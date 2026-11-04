@@ -1035,3 +1035,183 @@ test('范围和思考菜单支持键盘选择，在最窄短窗口中保持可�
   assert.equal(await page.locator('#linuxdo-ai-root .panel').evaluate(el => el.scrollWidth > el.clientWidth), false);
   assert.equal(await page.evaluate(() => fixture.calls.length + fixture.requests.length), 0);
 });
+
+test('回归：隔离世界中的凭据不暴露给页面脚本，设置页也不回填保存的 Key', async t => {
+  const page = await browser.newPage(); t.after(() => page.close());
+  await page.route('**/*', route => route.fulfill({ contentType: 'text/html', body: '<!doctype html><html><body></body></html>' }));
+  await page.goto('https://fixture.invalid/t/topic/1001');
+  const cdp = await page.context().newCDPSession(page);
+  const { frameTree } = await cdp.send('Page.getFrameTree');
+  const { executionContextId } = await cdp.send('Page.createIsolatedWorld', { frameId: frameTree.frame.id, worldName: 'private-userscript' });
+  const bundle = await fs.readFile(new URL('../dist/linuxdo-ai.user.js', import.meta.url), 'utf8');
+  const injected = await cdp.send('Runtime.evaluate', { contextId: executionContextId, expression: `
+    const storedConfig = { endpoint: 'https://model.test/v1/chat/completions', key: 'private-regression-key', model: 'model' };
+    window.GM_getValue = (key, fallback) => key === 'linuxdo-ai:v1:config' ? structuredClone(storedConfig) : fallback;
+    window.GM_setValue = () => {}; window.GM_listValues = () => [];
+    window.GM_registerMenuCommand = (_name, callback) => { window.openTestSettings = callback; };
+    window.GM_addValueChangeListener = () => {};
+    window.GM_xmlhttpRequest = window.fetch = () => { throw Error('Unexpected network'); };
+    const originalAttach = Element.prototype.attachShadow;
+    Element.prototype.attachShadow = function (options) { const root = originalAttach.call(this, options); if (this.id === 'linuxdo-ai-root') window.testRoot = root; return root; };
+    ${bundle}
+  ` });
+  assert.equal(injected.exceptionDetails, undefined);
+  const exposed = await page.evaluate(() => {
+    const root = document.querySelector('#linuxdo-ai-root').shadowRoot;
+    root?.querySelector('[aria-label="模型设置"]').click();
+    return { gm: typeof GM_getValue, root: Boolean(root), key: root?.querySelector('input[type=password]').value || '' };
+  });
+  assert.equal(exposed.gm, 'undefined', '页面确实不能直接调用私有 GM API');
+  assert.deepEqual(exposed, { gm: 'undefined', root: false, key: '' });
+  const settings = await cdp.send('Runtime.evaluate', { contextId: executionContextId, returnByValue: true, expression: `
+    openTestSettings();
+    ({ stored: GM_getValue('linuxdo-ai:v1:config').key, input: testRoot.querySelector('input[type=password]').value, shown: !testRoot.querySelector('.settings').hidden })
+  ` });
+  assert.deepEqual(settings.result.value, { stored: 'private-regression-key', input: '', shown: true }, '正例确认有已存 Key 且设置已打开，输入框仍为空');
+  // 用真实指针检验 closed 根中的冒泡/外部点击逻辑；普通 UI 夹具的 open 根不能覆盖这个边界。
+  const pointerClick = async selector => {
+    const position = await cdp.send('Runtime.evaluate', { contextId: executionContextId, returnByValue: true, expression: `
+      (() => { const box = testRoot.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return { x: box.x + box.width / 2, y: box.y + box.height / 2, width: box.width }; })()
+    ` });
+    assert.ok(position.result.value.width > 0);
+    await page.mouse.click(position.result.value.x, position.result.value.y);
+  };
+  await pointerClick('[aria-label="返回对话"]');
+  await pointerClick('[aria-label="选择阅读范围"]');
+  await pointerClick('.scope-popover [data-value="first"]');
+  const scope = await cdp.send('Runtime.evaluate', { contextId: executionContextId, returnByValue: true, expression: 'testRoot.querySelector(".scope-button").textContent' });
+  assert.equal(scope.result.value, '仅首帖');
+  await pointerClick('[aria-label="更多操作"]');
+  await pointerClick('[aria-label="模型设置"]');
+  const visible = await cdp.send('Runtime.evaluate', { contextId: executionContextId, returnByValue: true, expression: '!testRoot.querySelector(".settings").hidden' });
+  assert.equal(visible.result.value, true);
+  await page.screenshot({ path: path.join(resultsDir, 'closed-shadow-settings.png') });
+});
+
+test('回归：保存和测速可留空沿用同地址的 Key，换地址或供应商必须重新填写', async t => {
+  const page = await setup(t); await configure(page); await openSettings(page);
+  const key = page.getByLabel('API Key', { exact: true });
+  assert.equal(await key.inputValue(), '');
+  await page.getByLabel('模型名', { exact: true }).fill('changed-model');
+  await page.getByRole('button', { name: '模型测速', exact: true }).click();
+  await page.locator('.test-result[data-state="complete"]').waitFor();
+  assert.equal(await page.evaluate(() => fixture.requests.at(-1).headers.Authorization), 'Bearer fixture-only-key');
+  await page.getByRole('button', { name: '保存', exact: true }).click();
+  assert.equal(await page.evaluate(() => GM_getValue('linuxdo-ai:v1:config').model), 'changed-model');
+  await openSettings(page);
+  await page.getByLabel('API 地址', { exact: true }).fill('https://other-model.test/v1');
+  await page.getByRole('button', { name: '模型测速', exact: true }).click();
+  assert.equal(await page.evaluate(() => fixture.requests.length), 1, '不能把已有 Key 发到新地址');
+  await page.getByRole('button', { name: '保存', exact: true }).click();
+  assert.equal(await page.evaluate(() => GM_getValue('linuxdo-ai:v1:config').endpoint), 'https://model.test/v1/chat/completions');
+  await key.fill('new-address-key'); await page.getByRole('button', { name: '保存', exact: true }).click();
+  await summary(page).click(); await done(page);
+  assert.equal(await page.evaluate(() => fixture.requests.at(-1).headers.Authorization), 'Bearer new-address-key');
+  await openSettings(page); await page.getByLabel('供应商', { exact: true }).selectOption('deepseek');
+  await page.getByRole('button', { name: '模型测速', exact: true }).click();
+  assert.equal(await page.evaluate(() => fixture.requests.length), 2, '换供应商也不能沿用其他地址的 Key');
+});
+
+async function secondTab(page) {
+  const other = await page.context().newPage(); await other.goto(url);
+  await other.locator('#linuxdo-ai-topic-button').click(); await readAll(other);
+  return other;
+}
+async function ask(page, question) { await input(page).fill(question); await input(page).press('Enter'); await done(page); }
+async function allHistoryQuestions(page) {
+  await page.reload(); await page.locator('#linuxdo-ai-topic-button').click();
+  const ids = await page.getByLabel('选择历史对话', { exact: true }).locator('option').evaluateAll(options => options.map(option => option.value));
+  const questions = [];
+  for (const id of ids) {
+    await page.getByRole('button', { name: '更多操作', exact: true }).click();
+    await page.getByRole('button', { name: '历史', exact: true }).click();
+    await page.getByLabel('选择历史对话', { exact: true }).selectOption(id);
+    questions.push(...await page.locator('.message.user .body').allTextContents());
+    // 选择当前项时不会发 change，显式关闭仍展开的菜单。
+    await page.keyboard.press('Escape');
+    if (!(await input(page).isVisible())) await page.locator('#linuxdo-ai-topic-button').click();
+  }
+  return questions;
+}
+
+test('回归：旧标签页保存范围和发送问题不覆盖另一页新增的会话', async t => {
+  const a = await setup(t); await configure(a); const b = await secondTab(a);
+  await ask(a, 'A 独立会话');
+  await chooseScope(b, 'first'); await ask(b, 'B 独立会话');
+  assert.deepEqual((await allHistoryQuestions(a)).sort(), ['A 独立会话', 'B 独立会话']);
+});
+
+test('回归：同会话并发生成保留完整问答配对，刷新与重新生成不复活已替换的回答', async t => {
+  const a = await setup(t); await configure(a); await ask(a, '共同的第一问');
+  const b = await secondTab(a);
+  await Promise.all([a.evaluate(() => fixture.setMode('slow')), b.evaluate(() => fixture.setMode('slow'))]);
+  await Promise.all([ask(a, 'A 并发问题'), ask(b, 'B 并发问题')]);
+  const questions = await allHistoryQuestions(a);
+  assert.equal(questions[0], '共同的第一问');
+  assert.deepEqual(questions.slice(1).sort(), ['A 并发问题', 'B 并发问题']);
+  const roles = await a.locator('.message').evaluateAll(items => items.map(item => item.classList.contains('user') ? 'user' : 'assistant'));
+  assert.deepEqual(roles, ['user', 'assistant', 'user', 'assistant', 'user', 'assistant']);
+  const oldAnswer = await a.locator('.message.assistant').last().getAttribute('data-message-id');
+  await a.getByRole('button', { name: '重新生成', exact: true }).last().click(); await done(a);
+  await chooseScope(b, 'first');
+  assert.equal((await allHistoryQuestions(a)).length, 3);
+  assert.equal(await a.locator(`[data-message-id="${oldAnswer}"]`).count(), 0, '旧标签页不能复活已替换的回答');
+});
+
+test('回归：旧格式历史原样保留，追加问答和重新生成后仍能恢复', async t => {
+  const page = await setup(t); await configure(page);
+  const legacy = { version: 1, title: '旧记录', activeId: 'legacy', sessions: [{ id: 'legacy', scope: '5', createdAt: 100,
+    messages: [{ id: 'old-q', role: 'user', content: '旧问题', status: 'complete', createdAt: 101 }, { id: 'old-a', role: 'assistant', content: '旧答案', status: 'complete', createdAt: 102 }] }] };
+  await page.evaluate(value => GM_setValue('linuxdo-ai:v1:topic:1001', value), legacy);
+  await page.reload(); await page.locator('#linuxdo-ai-topic-button').click();
+  assert.deepEqual(await page.locator('.message .body').allTextContents(), ['旧问题', '旧答案']);
+  await page.getByRole('button', { name: '重新生成', exact: true }).click(); await done(page);
+  await ask(page, '新问题');
+  assert.deepEqual(await allHistoryQuestions(page), ['旧问题', '新问题']);
+  assert.deepEqual(await page.evaluate(() => GM_getValue('linuxdo-ai:v1:topic:1001')), legacy, '旧记录作为只读底本，不破坏旧历史');
+  await page.evaluate(() => {
+    GM_setValue('linuxdo-ai:v1:prefs', { scope: 'first' });
+    GM_setValue('linuxdo-ai:v1:topic:1002', { sessions: [{ id: 'empty-legacy', createdAt: 100, scope: '5', messages: [] }], activeId: 'empty-legacy' });
+  });
+  await page.getByRole('button', { name: '话题二', exact: true }).click();
+  await page.locator('.scope-button').filter({ hasText: '仅首帖' }).waitFor();
+  await ask(page, '空会话的第一问');
+  await page.reload(); await page.locator('#linuxdo-ai-topic-button').click();
+  assert.equal(await page.locator('.scope-button').innerText(), '仅首帖', '首次问答固定实际阅读范围，刷新后不退回旧空会话的范围');
+});
+
+test('回归：关闭生成中的标签页保存已收到的内容，不覆盖另一页已完成问答', async t => {
+  const a = await setup(t); await configure(a); await ask(a, '先完成的问题'); const b = await secondTab(a);
+  await a.evaluate(() => fixture.setMode('slow')); await input(a).fill('关闭时的问题'); await input(a).press('Enter');
+  await a.locator('.assistant[data-status="generating"] .body').filter({ hasText: '主要内容' }).waitFor();
+  await ask(b, '另一页完成的问题'); await a.close();
+  assert.deepEqual((await allHistoryQuestions(b)).sort(), ['先完成的问题', '关闭时的问题', '另一页完成的问题'].sort());
+  const stopped = b.locator('.assistant[data-status="stopped"]');
+  assert.equal(await stopped.count(), 1); assert.match(await stopped.locator('.body').innerText(), /主要内容/);
+});
+
+for (const operation of ['生成', '测速']) test(`回归：${operation}期间收到远端配置后，下一次请求和思考设置使用最新地址、Key、模型`, async t => {
+  const a = await setup(t); await configure(a); const b = await secondTab(a);
+  await a.evaluate(() => fixture.setMode('slow'));
+  if (operation === '生成') { await input(a).fill('使用旧配置的当前问题'); await input(a).press('Enter'); }
+  else { await openSettings(a); await a.getByRole('button', { name: '模型测速', exact: true }).click(); }
+  await a.waitForFunction(() => fixture.requests.length === 1);
+  await openSettings(b);
+  await b.getByLabel('API 地址', { exact: true }).fill('https://new-model.test/v1');
+  await b.getByLabel('API Key', { exact: true }).fill('rotated-fixture-key');
+  await b.getByLabel('模型名', { exact: true }).fill('new-model');
+  await b.getByRole('button', { name: '保存', exact: true }).click();
+  await a.waitForFunction(() => fixture.remoteChanges.includes('linuxdo-ai:v1:config'));
+  if (operation === '生成') await done(a);
+  else { await a.locator('.test-result[data-state="complete"]').waitFor(); await a.getByRole('button', { name: '返回对话', exact: true }).click(); }
+  assert.equal(await a.evaluate(() => fixture.requests[0].payload.model), '测试模型', '进行中的请求仍使用开始时的快照');
+  await a.evaluate(() => fixture.setMode('normal')); await ask(a, '使用最新配置的下一问');
+  const request = await a.evaluate(() => fixture.requests.at(-1));
+  assert.equal(request.payload.model, 'new-model');
+  assert.equal(request.url, 'https://new-model.test/v1/chat/completions');
+  assert.equal(request.headers.Authorization, 'Bearer rotated-fixture-key');
+  await a.getByRole('button', { name: '选择思考强度', exact: true }).click();
+  await a.getByRole('menuitemradio', { name: '低', exact: true }).click();
+  const config = await a.evaluate(() => GM_getValue('linuxdo-ai:v1:config'));
+  assert.equal(config.model, 'new-model'); assert.equal(config.key, 'rotated-fixture-key'); assert.equal(config.effort, 'low');
+});

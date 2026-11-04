@@ -6,11 +6,20 @@
   const previewAnswer = '## 讨论要点\n\n帖子围绕 **pi 版本号的变化** 展开：新版本号出现跳跃，有人据此推测项目正在为 1.0 做准备。\n\n- 发帖者将版本号变化视为可能的发布信号。\n- 回复主要讨论新架构、旧分支，以及升级后的兼容性。\n- 目前的材料以猜测和期待为主，还不足以确定发布时间。\n\n## 可以确认什么\n\n版本号发生了变化，但 **版本号变化与正式发布是两件事**。判断是否进入 1.0，还需要结合项目的发布说明与维护者公告。\n\n> 先看变更日志，再决定是否升级日常环境。\n\n### 如果准备升级\n\n1. 保留现有配置与会话记录。\n2. 在独立环境验证常用功能。\n3. 核对插件与模型配置是否兼容。\n\n这是一段用于检视排版与交互的模拟回答。';
   const reasoningText = '用户想了解回复里大家的看法。先按楼层梳理：首帖把版本号跳跃当作 1.0 的信号；\n第 2 楼更关心配置、插件和会话能否迁移；\n第 3 楼认为应以维护者的变更记录为准。\n这些都是推测和关切，需要和已确认的事实分开说明。';
   const calls = [], requests = [];
+  // 普通 UI 用例需要穿透影子根；隔离世界安全用例不加载本夹具，检查真实的 closed 根。
+  const attachShadow = Element.prototype.attachShadow;
+  Element.prototype.attachShadow = function (options) { return attachShadow.call(this, this.id === 'linuxdo-ai-root' ? { ...options, mode: 'open' } : options); };
   let mode = 'normal';
   window.GM_getValue = (key, fallback) => { const value = localStorage.getItem(storeKey + key); return value === null ? fallback : JSON.parse(value); };
   window.GM_setValue = (key, value) => localStorage.setItem(storeKey + key, JSON.stringify(value));
+  window.GM_listValues = () => Object.keys(localStorage).filter(key => key.startsWith(storeKey)).map(key => key.slice(storeKey.length));
   window.GM_registerMenuCommand = () => {};
-  window.GM_addValueChangeListener = () => {};
+  const remoteChanges = [];
+  window.GM_addValueChangeListener = (key, callback) => window.addEventListener('storage', event => {
+    if (event.key !== storeKey + key) return;
+    callback(key, JSON.parse(event.oldValue || 'null'), JSON.parse(event.newValue || 'null'), true);
+    remoteChanges.push(key);
+  });
   if (isPreview) {
     const scene = params.get('scene') || 'conversation';
     const time = Date.now();
@@ -87,7 +96,7 @@
       }, 10);
       return { abort() { clearTimeout(timer); options.onabort?.(); } };
     }
-    const request = { url: options.url, payload: JSON.parse(options.data), aborted: false }; requests.push(request);
+    const request = { url: options.url, headers: options.headers, payload: JSON.parse(options.data), aborted: false }; requests.push(request);
     let controller, timer;
     const currentMode = mode;
     const response = new ReadableStream({ start(value) { controller = value; }, cancel() { clearTimeout(timer); } });
@@ -170,5 +179,5 @@
   function rerenderMenu(index) {
     renderPostMenu(document.querySelectorAll('main nav.post-controls')[index]);
   }
-  window.fixture = { calls, requests, imageRequests, actionClicks, setMode(value) { mode = value; }, storeKey, addPost, rerenderMenu, get menuClicks() { return menuClicks; } };
+  window.fixture = { calls, requests, imageRequests, actionClicks, remoteChanges, setMode(value) { mode = value; }, storeKey, addPost, rerenderMenu, get menuClicks() { return menuClicks; } };
 })();

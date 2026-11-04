@@ -1,4 +1,5 @@
-import { SCOPES, EFFORTS, SUMMARY_PROMPT, topicIdFromUrl, validateConfig, isDeepSeek, selectedEffort, measureModel, loadTopic, scopeContext, buildMessages, streamChat, checkAbort, abortError } from './core.js';
+import { SCOPES, EFFORTS, SUMMARY_PROMPT, topicIdFromUrl, normalizeEndpoint, validateConfig, isDeepSeek, selectedEffort, measureModel, loadTopic, scopeContext, buildMessages, streamChat, checkAbort, abortError } from './core.js';
+import { TopicStore } from './store.js';
 import { element, aiIcon, uiIcon, renderMarkdown, htmlToText } from './render.js';
 import { SHARE_THEMES, shareCard, shareTime, renderShareImage, preparePost, postCard, measurePost } from './share.js';
 import styles from './style.css';
@@ -11,7 +12,6 @@ const PREFS_KEY = `${PREFIX}prefs`;
 const SIZE = { minHeight: 320, minWidth: 360, maxWidth: 900, step: 24 };
 const DEEPSEEK = { endpoint: 'https://api.deepseek.com/chat/completions', models: ['deepseek-flash', 'deepseek-v4-pro'] };
 const uuid = () => crypto.randomUUID();
-const clone = value => JSON.parse(JSON.stringify(value));
 const labels = { first: '仅首帖', '5': '前 5 帖', all: '全部帖子' };
 const state = { topicId: null, record: null, session: null, task: null, probe: null, read: null, config: {}, open: false, view: 'chat', popover: null };
 const nodes = new Map();
@@ -35,11 +35,17 @@ function lastScope() {
   const { scope } = readPrefs();
   return Object.hasOwn(SCOPES, scope) ? scope : '5';
 }
-const savedConfig = readValue(CONFIG_KEY, {});
-state.config = savedConfig && typeof savedConfig === 'object' && !Array.isArray(savedConfig) ? savedConfig : {};
+function latestConfig() {
+  const saved = readValue(CONFIG_KEY, {});
+  state.config = saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
+  return state.config;
+}
+latestConfig();
+const topicStore = new TopicStore({ get: readValue, set: (key, value) => GM_setValue(key, value), keys: () => GM_listValues() });
 
 const host = element('div', { id: 'linuxdo-ai-root', lang: 'zh-CN' });
-const root = host.attachShadow({ mode: 'open' });
+// @sandbox DOM 的隔离世界共享 DOM；closed 根防止页面脚本读取输入或合成敏感表单操作。
+const root = host.attachShadow({ mode: 'closed' });
 root.append(element('style', { text: styles }));
 const launcher = element('button', { class: 'launcher', title: 'AI 总结', 'aria-label': 'AI 总结', 'aria-expanded': 'false', hidden: true, onClick: activate }, [aiIcon()]);
 const pageStyle = element('style', { text: `
@@ -120,7 +126,7 @@ const effortOptions = Object.entries(EFFORTS).map(([value, label]) => element('b
   onClick: () => {
     if (state.task) return;
     try {
-      const config = { ...state.config, effort: value };
+      const config = { ...latestConfig(), effort: value };
       GM_setValue(CONFIG_KEY, config); state.config = config; refreshControls(); closePopover(true);
     } catch { setStatus('思考强度保存失败，请重试。', true); }
   },
@@ -200,12 +206,25 @@ function showProviderFields() {
   deepseekField.hidden = !official;
   deepseekModel.disabled = !official;
 }
-providerSelect.addEventListener('change', () => { keyInput.value = ''; showProviderFields(); setStatus(''); });
+let reuseSavedKey = false;
+function canReuseKey() {
+  if (!reuseSavedKey || !state.config.key || providerSelect.value !== savedProvider()) return false;
+  try { return normalizeEndpoint(providerSelect.value === 'deepseek' ? DEEPSEEK.endpoint : endpointInput.value) === normalizeEndpoint(state.config.endpoint); }
+  catch { return false; }
+}
+function refreshKeyField() {
+  const reusable = canReuseKey();
+  keyInput.required = !reusable;
+  keyInput.placeholder = reusable ? '已保存，留空继续使用' : '填写 API Key';
+}
+providerSelect.addEventListener('change', () => { reuseSavedKey = false; keyInput.value = ''; showProviderFields(); refreshKeyField(); setStatus(''); });
+endpointInput.addEventListener('input', refreshKeyField);
 deepseekModel.addEventListener('change', () => { showProviderFields(); if (!modelField.hidden) modelInput.focus(); });
 settings.addEventListener('input', () => { testResult.hidden = true; });
 function draftConfig() {
+  latestConfig(); refreshKeyField();
   const official = providerSelect.value === 'deepseek';
-  const config = validateConfig({ endpoint: official ? DEEPSEEK.endpoint : endpointInput.value, key: keyInput.value,
+  const config = validateConfig({ endpoint: official ? DEEPSEEK.endpoint : endpointInput.value, key: keyInput.value.trim() || (canReuseKey() ? state.config.key : ''),
     model: official && deepseekModel.value !== 'custom' ? deepseekModel.value : modelInput.value,
   });
   // 更换为未知接口时从“默认”开始，避免沿用 DeepSeek 的专属参数。
@@ -308,11 +327,15 @@ root.addEventListener('keydown', event => {
     else closePanel({ instant: true });
   }
 });
-document.addEventListener('pointerdown', event => {
+// closed 根的内部路径只在根内可见；document 只负责真正来自面板外的点击。
+root.addEventListener('pointerdown', event => {
   if (!state.popover) return;
   const path = event.composedPath();
   const [popover, trigger] = popoverParts(state.popover);
   if (!path.includes(popover) && !path.includes(trigger)) closePopover();
+});
+document.addEventListener('pointerdown', event => {
+  if (state.popover && !event.composedPath().includes(host)) closePopover();
 });
 for (const [menu, options] of [[scopePopover, scopeOptions], [effortPopover, effortOptions]]) {
   menu.addEventListener('keydown', event => {
@@ -403,7 +426,9 @@ function togglePopover(name, event) {
 function newSession(scope = lastScope()) { return { id: uuid(), createdAt: Date.now(), scope, messages: [] }; }
 // 还没提问的对话沿用上次的范围；已有问答的对话保留原范围，追问的上下文与之前的回答一致。
 function loadRecord(topicId) {
-  const saved = readValue(`${PREFIX}topic:${topicId}`, null);
+  let saved;
+  try { saved = topicStore.read(topicId); }
+  catch { storageNotice = '无法读取本地对话，请检查油猴存储权限。'; }
   const sessions = Array.isArray(saved?.sessions) ? saved.sessions.filter(session => session?.id && Array.isArray(session.messages)).map(session => {
     const messages = session.messages.filter(m => ['user', 'assistant'].includes(m.role) && typeof m.content === 'string').map(m => ({
       ...m, status: m.status === 'generating' ? 'stopped' : m.status,
@@ -412,13 +437,16 @@ function loadRecord(topicId) {
     const scope = !messages.length ? lastScope() : Object.hasOwn(SCOPES, session.scope) ? session.scope : '5';
     return { ...session, createdAt: Number.isFinite(session.createdAt) ? session.createdAt : Date.now(), scope, messages };
   }) : [];
-  if (!sessions.length) sessions.push(newSession());
-  return { version: 1, title: typeof saved?.title === 'string' ? saved.title : '', sessions,
-    activeId: sessions.some(s => s.id === saved?.activeId) ? saved.activeId : sessions[0].id };
+  const record = { version: 2, title: typeof saved?.title === 'string' ? saved.title : '', sessions,
+    activeId: sessions.some(s => s.id === saved?.activeId) ? saved.activeId : sessions[0]?.id };
+  // 基线用已规范化的历史，避免本页把另一个标签页仍在生成的回答回写为 stopped。
+  topicStore.remember(record);
+  if (!sessions.length) { const session = newSession(); sessions.push(session); record.activeId = session.id; }
+  return record;
 }
 function persist(record = state.record, topicId = state.topicId) {
   if (!record || !topicId) return;
-  try { GM_setValue(`${PREFIX}topic:${topicId}`, clone(record)); }
+  try { topicStore.write(topicId, record); }
   catch { storageNotice = '本地保存失败，对话暂时仍在当前窗口。请检查浏览器存储空间。'; setStatus(storageNotice, true); }
 }
 function setStatus(text, error = false) {
@@ -448,10 +476,11 @@ function setView(view) {
     void drawExport();
     exportThemes.find(option => option.dataset.value === shot.theme)?.focus();
   } else if (view === 'settings') {
+    latestConfig(); reuseSavedKey = true;
     providerSelect.value = savedProvider();
-    endpointInput.value = state.config.endpoint || ''; keyInput.value = state.config.key || ''; modelInput.value = state.config.model || '';
+    endpointInput.value = state.config.endpoint || ''; keyInput.value = ''; modelInput.value = state.config.model || '';
     deepseekModel.value = DEEPSEEK.models.includes(state.config.model) ? state.config.model : state.config.model && savedProvider() === 'deepseek' ? 'custom' : DEEPSEEK.models[0];
-    showProviderFields(); keyInput.focus();
+    showProviderFields(); refreshKeyField(); keyInput.focus();
   } else { keyInput.value = ''; if (state.open) questionInput.focus(); resizeComposer(); if (returning) restoreScroll(); }
 }
 function openPanel(instant = false) {
@@ -803,7 +832,7 @@ async function send(rawQuestion, replaceLast = false) {
   if (!question || state.task || !state.session || !state.topicId) return;
   closePopover();
   let config;
-  try { config = validateConfig(state.config); }
+  try { config = validateConfig(latestConfig()); }
   catch { openPanel(); setView('settings'); return; }
   const task = { topicId: state.topicId, record: state.record, session: state.session, controller: new AbortController(), lastSave: 0 };
   state.task = task; refreshControls();
@@ -817,8 +846,11 @@ async function send(rawQuestion, replaceLast = false) {
     task.record.title = context.title;
     const history = replaceLast ? task.session.messages.slice(0, -2) : task.session.messages;
     const messages = buildMessages(context, history, question);
+    const replaced = replaceLast ? task.session.messages.at(-2)?.id : null;
     if (replaceLast) task.session.messages.splice(-2);
     const ask = { id: uuid(), role: 'user', content: question, status: 'complete', createdAt: Date.now() };
+    // 替换关系与新问答原子保存；另一页的旧快照或迟到生成不能复活被替换的问答。
+    if (replaced) ask.replaces = replaced;
     answer = { id: uuid(), role: 'assistant', content: '', status: 'generating', model: config.model, createdAt: Date.now() };
     // 生成中输入框保持可写，只清掉这次提交的问题，读取期间写下的新草稿留着。
     task.session.messages.push(ask, answer);
@@ -1001,5 +1033,7 @@ window.addEventListener('pagehide', () => {
   }
 });
 if (typeof GM_registerMenuCommand === 'function') GM_registerMenuCommand('Linux.do AI 设置', () => { openPanel(); setView('settings'); });
-if (typeof GM_addValueChangeListener === 'function') GM_addValueChangeListener(CONFIG_KEY, (_key, _old, value, remote) => { if (remote && !state.task && !state.probe) { state.config = value || {}; refreshControls(); } });
+if (typeof GM_addValueChangeListener === 'function') GM_addValueChangeListener(CONFIG_KEY, (_key, _old, value, remote) => {
+  if (remote) { latestConfig(); refreshControls(); if (state.view === 'settings') refreshKeyField(); }
+});
 reconcile();

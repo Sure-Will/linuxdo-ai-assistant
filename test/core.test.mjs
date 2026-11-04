@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import { topicIdFromUrl, normalizeEndpoint, validateConfig, wantedPostIds, loadTopic, scopeContext, EventStreamParser, buildMessages, streamChat } from '../src/core.js';
+import { TopicStore } from '../src/store.js';
 
 test('识别 slug、纯数字话题地址与楼层地址', () => {
   for (const url of ['/t/topic/123/45', '/t/123/45', '/t/123', '/t/中文/123?x=1']) assert.equal(topicIdFromUrl(url), '123');
@@ -226,4 +227,65 @@ test('安装文件的版本号与 package.json 一致，并从 main 分支自动
   const raw = 'https://raw.githubusercontent.com/Sure-Will/linuxdo-ai-assistant/main/dist/linuxdo-ai.user.js';
   assert.equal(field('updateURL'), raw);
   assert.equal(field('downloadURL'), raw);
+});
+
+function sharedTopicStores() {
+  const values = new Map();
+  const storage = { get: (key, fallback) => values.has(key) ? structuredClone(values.get(key)) : fallback,
+    set: (key, value) => values.set(key, structuredClone(value)), keys: () => [...values.keys()] };
+  return { values, a: new TopicStore(storage), b: new TopicStore(storage) };
+}
+const turnMessages = (id, content, time = 100) => [
+  { id: `${id}-q`, role: 'user', content: `问题 ${id}`, status: 'complete', createdAt: time },
+  { id: `${id}-a`, role: 'assistant', content, status: 'generating', createdAt: time },
+];
+function storedSession(store) {
+  const record = store.read('42'); store.remember(record);
+  if (!record.sessions.length) { record.sessions.push({ id: 'shared', createdAt: 1, scope: '5', messages: [] }); record.activeId = 'shared'; }
+  return record;
+}
+test('并发存储：交错保存同会话问答，不覆盖彼此内容或交错问答配对', () => {
+  const { a, b } = sharedTopicStores();
+  const first = storedSession(a); a.write('42', first); const second = storedSession(b);
+  first.sessions[0].messages.push(...turnMessages('a', 'A 半段'));
+  second.sessions[0].messages.push(...turnMessages('b', 'B 半段'));
+  a.write('42', first); b.write('42', second);
+  first.sessions[0].messages[1].content = 'A 完整'; first.sessions[0].messages[1].status = 'complete';
+  a.write('42', first);
+  second.sessions[0].messages[1].content = 'B 完整'; second.sessions[0].messages[1].status = 'complete';
+  b.write('42', second);
+  assert.deepEqual(a.read('42').sessions[0].messages.map(m => m.content), ['问题 a', 'A 完整', '问题 b', 'B 完整']);
+  assert.deepEqual(a.read('other').sessions, [], '其他话题不混入记录');
+});
+test('并发存储：替换仍在生成的回答后，迟到保存及多次替换不能复活旧问答', () => {
+  const { a, b } = sharedTopicStores(); const first = storedSession(a);
+  first.sessions[0].messages.push(...turnMessages('a', '旧半段')); a.write('42', first);
+  const second = storedSession(b);
+  const replacement = turnMessages('b', '重试答案', 200); replacement[0].replaces = 'a-q';
+  second.sessions[0].messages = replacement; b.write('42', second);
+  first.sessions[0].messages[1].content = '旧任务迟到的完整答案'; a.write('42', first);
+  assert.deepEqual(a.read('42').sessions[0].messages.map(m => m.id), ['b-q', 'b-a']);
+  const retryAgain = storedSession(b), newest = turnMessages('c', '再次重试', 300); newest[0].replaces = 'b-q';
+  retryAgain.sessions[0].messages = newest; b.write('42', retryAgain);
+  second.sessions[0].messages[1].content = '第一次重试迟到更新'; b.write('42', second);
+  assert.deepEqual(a.read('42').sessions[0].messages.map(m => m.id), ['c-q', 'c-a']);
+});
+test('并发存储：旧页面保存其他变化不回写已过期的范围和已完成回答状态', () => {
+  const { a, b } = sharedTopicStores(); const first = storedSession(a);
+  first.sessions[0].messages.push(...turnMessages('a', '半段')); a.write('42', first);
+  const second = b.read('42'); second.sessions[0].messages[1].status = 'stopped'; b.remember(second);
+  first.sessions[0].scope = 'first'; first.sessions[0].messages[1].status = 'complete'; a.write('42', first);
+  second.title = '新标题'; b.write('42', second);
+  const saved = a.read('42');
+  assert.equal(saved.sessions[0].scope, 'first'); assert.equal(saved.sessions[0].messages[1].status, 'complete'); assert.equal(saved.title, '新标题');
+});
+
+test('空会话沿用新的默认范围后，首次问答固化该范围供刷新后追问使用', () => {
+  const { a, b } = sharedTopicStores(); const initial = storedSession(a); a.write('42', initial);
+  const loaded = b.read('42');
+  loaded.sessions[0].scope = 'first'; // 与 loadRecord 对尚无问答的会话应用 lastScope 的规则一致。
+  b.remember(loaded);
+  loaded.sessions[0].messages.push(...turnMessages('first-scope', '仅依据首帖的答案'));
+  b.write('42', loaded);
+  assert.equal(a.read('42').sessions[0].scope, 'first');
 });
