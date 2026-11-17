@@ -118,11 +118,31 @@ export function renderMarkdown(text) {
   catch { return document.createTextNode(String(text || '')); }
 }
 
-export function htmlToText(html) {
+// 优先取 srcset 中 1.5 倍的版本：比默认缩略图清晰，又比原图小。
+function imageUrl(node) {
+  const wider = (node.getAttribute('srcset') || '').split(',').map(item => item.trim().split(/\s+/)).find(([, size]) => size === '1.5x')?.[0];
+  try {
+    const url = new URL(wider || node.getAttribute('src') || '', location.href);
+    return ['https:', 'http:'].includes(url.protocol) ? url.href : null;
+  } catch { return null; }
+}
+
+// floor 为楼层号。正文图片按“楼层-序号”编号并收集网址，供视觉模型对照；
+// 文件名、尺寸和原图链接不写进正文。引用和链接预览里的图片不编号，emoji 保留代码，头像去掉。
+export function htmlToText(html, floor = 0) {
   const template = document.createElement('template');
   template.innerHTML = html;
-  template.content.querySelectorAll('script,style,noscript,iframe,object,form,button,.quote-controls').forEach(node => node.remove());
-  template.content.querySelectorAll('img').forEach(node => node.replaceWith(document.createTextNode(node.alt ? `[图片：${node.alt}]` : '[图片]')));
+  template.content.querySelectorAll('script,style,noscript,iframe,object,form,button,.quote-controls,.lightbox-wrapper .meta').forEach(node => node.remove());
+  const images = [];
+  template.content.querySelectorAll('img').forEach(node => {
+    if (node.classList.contains('emoji')) { node.replaceWith(document.createTextNode(node.alt || '')); return; }
+    if (node.classList.contains('avatar') || node.closest('.onebox')) { node.remove(); return; }
+    const url = !node.closest('aside.quote') && imageUrl(node);
+    if (!url) { node.replaceWith(document.createTextNode('[图片]')); return; }
+    const label = `#${floor}-${images.length + 1}`;
+    images.push({ label, url });
+    node.replaceWith(document.createTextNode(`[图片 ${label}]`));
+  });
   const blockTags = new Set(['P', 'DIV', 'PRE', 'BLOCKQUOTE', 'UL', 'OL', 'LI', 'H1', 'H2', 'H3', 'H4', 'TR']);
   function read(node) {
     if (node.nodeType === Node.TEXT_NODE) return node.textContent;
@@ -131,11 +151,12 @@ export function htmlToText(html) {
     let text = [...node.childNodes].map(read).join('');
     if (node.nodeName === 'LI') text = `• ${text}`;
     if (node.nodeName === 'TD' || node.nodeName === 'TH') text += '\t';
-    if (node.nodeName === 'A') {
+    // 图片框的链接只是原图地址，不写进正文。
+    if (node.nodeName === 'A' && !node.classList.contains('lightbox')) {
       const href = safeHref(node.getAttribute('href'));
       if (href && text.trim() !== href) text += ` (${href})`;
     }
     return blockTags.has(node.nodeName) ? `\n${text}\n` : text;
   }
-  return read(template.content).replace(/\n[\t ]*\n(?:[\t ]*\n)+/g, '\n\n').trim();
+  return { text: read(template.content).replace(/\n[\t ]*\n(?:[\t ]*\n)+/g, '\n\n').trim(), images };
 }

@@ -1215,3 +1215,93 @@ for (const operation of ['生成', '测速']) test(`回归：${operation}期间�
   const config = await a.evaluate(() => GM_getValue('linuxdo-ai:v1:config'));
   assert.equal(config.model, 'new-model'); assert.equal(config.key, 'rotated-fixture-key'); assert.equal(config.effort, 'low');
 });
+
+// 切到带图片的夹具模式并重新读取原文；记录状态栏出现过的文字，生成开始后状态栏会清空。
+async function readImages(page, mode) {
+  await page.evaluate(value => fixture.setMode(value), mode);
+  await refreshContext(page);
+  await page.locator('#linuxdo-ai-root .context-count[data-state="ready"]').waitFor({ state: 'attached' });
+  await page.keyboard.press('Escape');
+  await page.evaluate(() => {
+    fixture.imageRequests.length = 0;
+    const status = document.querySelector('#linuxdo-ai-root').shadowRoot.querySelector('.status');
+    window.statusLog = [];
+    new MutationObserver(() => window.statusLog.push(status.textContent)).observe(status, { childList: true, characterData: true, subtree: true });
+  });
+}
+const material = page => page.evaluate(() => fixture.requests.at(-1).payload.messages[1].content);
+
+test('DeepSeek Flash 默认发送帖子图片：正文只留编号，图片紧跟编号，失败的图不阻止发送，追问不重复下载', async t => {
+  const page = await setup(t);
+  assert.equal(await page.getByLabel('发送帖子图片').isChecked(), true, 'DeepSeek Flash 默认打开');
+  await page.getByLabel('API Key', { exact: true }).fill('fixture-deepseek-key');
+  await page.getByRole('button', { name: '保存', exact: true }).click();
+  await readImages(page, 'images');
+  await summary(page).click(); await done(page);
+  const parts = await material(page);
+  assert.ok(Array.isArray(parts), '有图片时材料为多段内容');
+  const text = parts[0].text;
+  assert.match(text, /\[图片 #2-1\]/); assert.match(text, /\[图片 #2-2\]/); assert.match(text, /附带 1 张帖子图片/);
+  for (const noise of ['table.png', '800×450', 'cdn.example.test', '[图片：']) assert.ok(!text.includes(noise), `正文不含 ${noise}`);
+  assert.deepEqual(parts.slice(1).map(part => part.type === 'text' ? part.text : part.image_url.url.slice(0, 23)), ['[图片 #2-1]', 'data:image/jpeg;base64,'],
+    '读取失败的 #2-2 只留正文占位，不附带也不报错');
+  const downloads = await page.evaluate(() => fixture.imageRequests);
+  assert.ok(downloads.some(url => url.includes('optimized/table.png')), '跨域图片经油猴请求下载');
+  assert.ok(downloads.every(url => !/emoji|avatar/.test(url)), '不下载 emoji 和引用头像');
+  assert.ok((await page.evaluate(() => window.statusLog)).includes('已读取 5/47 帖、1 张图（1 张读取失败），正在生成…'));
+  await input(page).fill('图里写了什么'); await input(page).press('Enter'); await done(page);
+  assert.equal((await page.evaluate(() => fixture.imageRequests)).length, downloads.length, '追问复用已下载和已失败的结果，不重新请求');
+  const messages = await page.evaluate(() => fixture.requests.at(-1).payload.messages);
+  assert.equal(messages[1].content.filter(part => part.type === 'image_url').length, 1);
+  assert.equal(messages.at(-1).content, '图里写了什么');
+  assert.equal(await page.evaluate(() => window.fixturePostXss), undefined, '解析正文不执行帖子里的脚本');
+});
+
+test('V4 Pro 不发图片且开关不可用；自定义接口默认不发，手动打开后发送并在设置中保留', async t => {
+  const page = await setup(t);
+  const toggle = page.getByLabel('发送帖子图片');
+  await page.getByLabel('模型', { exact: true }).selectOption('deepseek-v4-pro');
+  assert.equal(await toggle.isChecked(), false); assert.equal(await toggle.isDisabled(), true);
+  assert.equal(await page.getByText('该模型不支持图片', { exact: true }).isVisible(), true);
+  await page.screenshot({ path: path.join(resultsDir, 'settings-images-unsupported.png') });
+  await page.getByLabel('模型', { exact: true }).selectOption('deepseek-flash');
+  assert.equal(await toggle.isChecked(), true); assert.equal(await toggle.isDisabled(), false);
+  await page.getByLabel('模型', { exact: true }).selectOption('deepseek-v4-pro');
+  await page.getByLabel('API Key', { exact: true }).fill('fixture-deepseek-key');
+  await page.getByRole('button', { name: '保存', exact: true }).click();
+  await readImages(page, 'images');
+  await summary(page).click(); await done(page);
+  const text = await material(page);
+  assert.equal(typeof text, 'string', '不支持图片的模型仍发纯文本'); assert.match(text, /\[图片 #2-1\]/);
+  assert.equal((await page.evaluate(() => fixture.imageRequests)).length, 0, '不下载图片');
+  await openSettings(page);
+  await page.getByLabel('供应商', { exact: true }).selectOption('custom');
+  await page.getByLabel('API 地址', { exact: false }).fill('https://model.test/v1');
+  await page.getByLabel('API Key', { exact: false }).fill('fixture-only-key');
+  await page.getByLabel('模型名', { exact: false }).fill('测试模型');
+  assert.equal(await toggle.isChecked(), false, '自定义接口默认不发'); assert.equal(await toggle.isDisabled(), false);
+  await toggle.check();
+  await page.screenshot({ path: path.join(resultsDir, 'settings-images-custom.png') });
+  await page.getByRole('button', { name: '保存', exact: true }).click();
+  await openSettings(page);
+  assert.equal(await toggle.isChecked(), true, '重新打开设置显示保存的选择');
+  await page.keyboard.press('Escape');
+  await summary(page).click(); await done(page);
+  const parts = await material(page);
+  assert.ok(Array.isArray(parts)); assert.equal(parts.filter(part => part.type === 'image_url').length, 1);
+});
+
+test('图片超过上限时按楼层顺序只发送前 20 张', async t => {
+  const page = await setup(t);
+  await page.getByLabel('API Key', { exact: true }).fill('fixture-deepseek-key');
+  await page.getByRole('button', { name: '保存', exact: true }).click();
+  await readImages(page, 'many-images');
+  await summary(page).click(); await done(page);
+  const parts = await material(page);
+  const labels = parts.slice(1).filter(part => part.type === 'text').map(part => part.text);
+  assert.equal(parts.filter(part => part.type === 'image_url').length, 20);
+  assert.deepEqual([labels[0], labels[1], labels.at(-1)], ['[图片 #2-1]', '[图片 #2-2]', '[图片 #2-20]']);
+  assert.match(parts[0].text, /\[图片 #2-25\]/, '超出的图片仍在正文中保留编号');
+  assert.ok((await page.evaluate(() => window.statusLog)).includes('已读取 5/47 帖、20 张图（另有 5 张超出 20 张上限未发送），正在生成…'));
+  assert.equal((await page.evaluate(() => fixture.imageRequests)).length, 20, '超出上限的图片不下载');
+});

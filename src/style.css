@@ -165,6 +165,12 @@ select { padding: 8px 10px; min-height: 40px; background: var(--ai-bg); border: 
 .field { display: block; margin-bottom: 18px; }
 .field span { display: block; margin-bottom: 7px; font-size: 12px; }
 .field select { width: 100%; min-height: 40px; padding: 8px 12px; }
+.check-field { display: flex; align-items: center; gap: 8px; min-height: 24px; cursor: pointer; }
+.check-field input { flex: none; width: 16px; height: 16px; margin: 0; padding: 0; accent-color: var(--ai-accent); cursor: inherit; }
+.check-field span { margin-bottom: 0; font-size: 13px; }
+.check-field .check-note { margin-left: auto; font-size: 12px; color: var(--ai-muted); }
+.check-field:has(input:disabled) { cursor: default; }
+.check-field:has(input:disabled) > span:not(.check-note) { opacity: .45; }
 .settings .actions { justify-content: flex-end; }
 .settings-actions { gap: 8px; }
 .test-result { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--ai-line); font-size: 12px; color: var(--ai-muted); overflow-wrap: anywhere; }

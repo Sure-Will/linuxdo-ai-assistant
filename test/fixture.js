@@ -55,6 +55,11 @@
 <table><thead><tr><th>指标</th><th>数值</th></tr></thead><tbody><tr><td>吐字速度</td><td>230 tps</td></tr></tbody></table>
 <p><span class="spoiler">隐藏内容</span> <a class="mention" href="/u/test">@test</a></p>
 <script>window.fixturePostXss = 1</script><img src="javascript:window.fixturePostXss=3" onerror="window.fixturePostXss = 2"><iframe src="https://example.com"></iframe>`;
+  // 话题读取的第 2 楼：images 模式带图片框、读取失败的图片、emoji 和引用头像；many-images 模式有 25 张同站图片。
+  const topicPost = (id, topic) => id !== 2 ? post(id, topic)
+    : mode === 'images' ? { ...post(id, topic), cooked: postCooked(topic) }
+    : mode === 'many-images' ? { ...post(id, topic), cooked: Array.from({ length: 25 }, (_, i) => `<p><img src="/fixture-image/many/${i + 1}.png" width="690" height="388"></p>`).join('') }
+    : post(id, topic);
   // 长帖：每段约三行，第 15 段后插一张截图；huge 超出单张图片的长度上限。
   const longCooked = count => Array.from({ length: count }, (_, i) => `<p>第 ${i + 1} 段：长帖分享图验收文字，检查只保留开头时的截断位置、渐隐和全文篇幅提示是否清楚。</p>${i === 14 ? '<p><img src="/fixture-image/long/shot.png" width="690" height="388"></p>' : ''}`).join('');
   const nativeFetch = window.fetch.bind(window);
@@ -81,10 +86,10 @@
     if (mode === 'forum-error') return new Response('<html>verification</html>', { status: 403 });
     if (url.pathname.endsWith('/posts.json')) {
       const ids = url.searchParams.getAll('post_ids[]').map(Number);
-      return json({ post_stream: { posts: (mode === 'missing' ? ids.slice(1) : ids).map(id => post(id, topic)) } });
+      return json({ post_stream: { posts: (mode === 'missing' ? ids.slice(1) : ids).map(id => topicPost(id, topic)) } });
     }
     return json({ id: Number(topic), title: isPreview ? previewTitle : topic === '1001' ? '长帖阅读验收：47 篇帖子，分批补齐' : '第二个测试话题：上下文必须独立',
-      post_stream: { stream: Array.from({ length: 47 }, (_, i) => i + 1), posts: [post(1, topic), post(2, topic)] } });
+      post_stream: { stream: Array.from({ length: 47 }, (_, i) => i + 1), posts: [topicPost(1, topic), topicPost(2, topic)] } });
   };
   const answer = '## 主要内容\n\n这段讨论关注 **长帖的完整读取** 与连续追问。默认只读前 5 帖，选择“全部帖子”后应补齐其余楼层。\n\n- 按所选范围获取帖子，避免漏掉尚未渲染的回复。\n- 话题切换时取消旧请求，保持对话独立。\n- 设置与对话保存在本地。\n\n| 检查项 | 预期 |\n| --- | --- |\n| 分批读取 | 47/47 帖 |\n| 继续追问 | 带入完整历史 |\n\n```js\nconst context = await loadTopic();\n```\n\n可以回看 [第 21 楼](https://linux.do/t/1001/21)。\n';
   window.GM_xmlhttpRequest = options => {

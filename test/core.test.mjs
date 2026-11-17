@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
-import { topicIdFromUrl, normalizeEndpoint, validateConfig, wantedPostIds, loadTopic, scopeContext, EventStreamParser, buildMessages, streamChat } from '../src/core.js';
+import { topicIdFromUrl, normalizeEndpoint, validateConfig, wantedPostIds, loadTopic, scopeContext, EventStreamParser, buildMessages, streamChat, sendsImages } from '../src/core.js';
 import { TopicStore } from '../src/store.js';
 
 test('识别 slug、纯数字话题地址与楼层地址', () => {
@@ -22,9 +22,11 @@ test('上下文默认计数包含首帖，去重后再截取', () => {
   for (const scope of ['10', '20']) assert.throws(() => wantedPostIds([1, 2], scope), /无效/);
 });
 const post = id => ({ id, post_number: id, username: `u${id}`, cooked: `内容 ${id}` });
+// 测试替身：正文原样返回，不含图片。
+const plain = html => ({ text: html, images: [] });
 test('长帖按 20 个补齐，排除接口夹带的其他帖子，三档范围从同一份截取', async () => {
   const calls = [], progress = [];
-  const data = await loadTopic({ topicId: '77', toText: x => x, onProgress: value => progress.push([value.posts.size, value.ids.length, value.done]), getJson: async path => {
+  const data = await loadTopic({ topicId: '77', toText: plain, onProgress: value => progress.push([value.posts.size, value.ids.length, value.done]), getJson: async path => {
     calls.push(path);
     if (path === '/t/77.json') return { id: 77, title: '长帖', post_stream: { stream: Array.from({ length: 47 }, (_, i) => i + 1), posts: [post(3), post(2), post(1)] } };
     const ids = new URL(path, 'https://linux.do').searchParams.getAll('post_ids[]').map(Number);
@@ -47,14 +49,14 @@ test('读取中所需楼层未到时返回 null，前几帖已到即可截取', 
   assert.equal(scopeContext(data, 'all'), null);
 });
 test('缺少楼层时不产生可发送的上下文', async () => {
-  const data = await loadTopic({ topicId: '9', toText: x => x, getJson: async path => path === '/t/9.json'
+  const data = await loadTopic({ topicId: '9', toText: plain, getJson: async path => path === '/t/9.json'
     ? { id: 9, post_stream: { stream: [1, 2], posts: [post(1)] } } : { post_stream: { posts: [] } } });
   assert.equal(scopeContext(data, 'first').count, 1);
   assert.throws(() => scopeContext(data, '5'), /只读到 1\/2/);
 });
 test('累计超过 12 万字后停止读取，首帖仍可用，全部帖子报超长', async () => {
   const calls = [], big = id => ({ ...post(id), cooked: 'x'.repeat(5000) });
-  const data = await loadTopic({ topicId: '8', toText: x => x, getJson: async path => {
+  const data = await loadTopic({ topicId: '8', toText: plain, getJson: async path => {
     calls.push(path);
     if (path === '/t/8.json') return { id: 8, post_stream: { stream: Array.from({ length: 200 }, (_, i) => i + 1), posts: [big(1)] } };
     return { post_stream: { posts: new URL(path, 'https://linux.do').searchParams.getAll('post_ids[]').map(Number).map(big) } };
@@ -67,7 +69,7 @@ test('累计超过 12 万字后停止读取，首帖仍可用，全部帖子报�
 });
 test('取消上下文加载后不继续请求下一批', async () => {
   const controller = new AbortController(); let count = 0;
-  await assert.rejects(loadTopic({ topicId: '9', signal: controller.signal, toText: x => x, getJson: async () => {
+  await assert.rejects(loadTopic({ topicId: '9', signal: controller.signal, toText: plain, getJson: async () => {
     count++; controller.abort(); return { id: 9, post_stream: { stream: [1, 2], posts: [post(1)] } };
   } }), { name: 'AbortError' }); assert.equal(count, 1);
 });
@@ -84,6 +86,39 @@ test('追问只带完整问答，保留材料计数和当前问题', () => {
     { role: 'user', content: '问题2' }, { role: 'assistant', content: '半截', status: 'stopped' },
   ], '继续解释');
   assert.match(messages[1].content, /1\/12/); assert.deepEqual(messages.slice(3).map(m => m.content), ['问题1', '答案1', '继续解释']);
+});
+test('帖子图片随楼层保存，范围只带所选楼层的图片并按楼层排序', async () => {
+  const withImages = (html, floor) => ({ text: html, images: floor % 2 ? [{ label: `#${floor}-1`, url: `https://cdn.test/${floor}.png` }] : [] });
+  const data = await loadTopic({ topicId: '6', toText: withImages, getJson: async path => path === '/t/6.json'
+    ? { id: 6, post_stream: { stream: [1, 2, 3, 4, 5, 6], posts: [post(3), post(1), post(2)] } }
+    : { post_stream: { posts: new URL(path, 'https://linux.do').searchParams.getAll('post_ids[]').map(Number).map(post) } } });
+  assert.deepEqual(scopeContext(data, 'first').images.map(image => image.label), ['#1-1']);
+  assert.deepEqual(scopeContext(data, '5').images.map(image => image.label), ['#1-1', '#3-1', '#5-1']);
+  assert.equal(scopeContext(data, 'all').images.at(-1).url, 'https://cdn.test/5.png');
+});
+test('有图片时材料改为多段内容，图片紧跟编号，字数上限只计文字', () => {
+  const context = { topicId: '8', title: '标题', text: '首帖 [图片 #1-1] [图片 #1-2]', count: 1, total: 1 };
+  const data = `data:image/jpeg;base64,${'A'.repeat(300_000)}`;
+  const messages = buildMessages(context, [{ role: 'user', content: '问题1' }, { role: 'assistant', content: '答案1', status: 'complete' }], '图里是什么', [{ label: '#1-1', data }]);
+  const parts = messages[1].content;
+  assert.ok(Array.isArray(parts));
+  assert.equal(parts[0].type, 'text'); assert.match(parts[0].text, /附带 1 张帖子图片/); assert.match(parts[0].text, /首帖 \[图片 #1-1\] \[图片 #1-2\]/);
+  assert.deepEqual(parts.slice(1), [{ type: 'text', text: '[图片 #1-1]' }, { type: 'image_url', image_url: { url: data } }]);
+  assert.match(messages[0].content, /没有附带的图片不要猜测/);
+  assert.deepEqual(messages.slice(3).map(m => m.content), ['问题1', '答案1', '图里是什么'], '图片只在材料里出现一次，追问历史仍是文字');
+  assert.equal(typeof buildMessages(context, [], '总结')[1].content, 'string', '没有图片时保持纯文本格式');
+});
+test('按服务商和模型决定是否发图：DeepSeek Flash 默认发送，V4 Pro 始终不发，其他接口由用户打开', () => {
+  const official = model => ({ endpoint: 'https://api.deepseek.com/chat/completions', model });
+  const custom = { endpoint: 'https://model.test/v1/chat/completions', model: 'vision-model' };
+  assert.equal(sendsImages(official('deepseek-flash')), true);
+  assert.equal(sendsImages({ ...official('deepseek-flash'), images: false }), false);
+  assert.equal(sendsImages({ ...official('deepseek-v4-pro'), images: true }), false);
+  assert.equal(sendsImages(official('deepseek-chat')), false);
+  assert.equal(sendsImages(custom), false);
+  assert.equal(sendsImages({ ...custom, images: true }), true);
+  assert.equal(validateConfig({ ...custom, key: 'k', images: true }).images, true, '发送前的配置校验保留用户的选择');
+  assert.ok(!Object.hasOwn(validateConfig({ ...custom, key: 'k' }), 'images'), '旧配置没有该项时不补默认值');
 });
 const config = { endpoint: 'https://model.test/v1/chat/completions', key: 'fake-test-key', model: 'test-model' };
 function mockRequest(text, { status = 200, type = 'text/event-stream', delay = 0, split = 1 } = {}) {

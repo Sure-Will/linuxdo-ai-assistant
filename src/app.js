@@ -1,7 +1,7 @@
-import { SCOPES, EFFORTS, SUMMARY_PROMPT, topicIdFromUrl, normalizeEndpoint, validateConfig, isDeepSeek, selectedEffort, measureModel, loadTopic, scopeContext, buildMessages, streamChat, checkAbort, abortError } from './core.js';
+import { SCOPES, EFFORTS, SUMMARY_PROMPT, MAX_IMAGES, topicIdFromUrl, normalizeEndpoint, validateConfig, isDeepSeek, selectedEffort, sendsImages, imagesUnsupported, measureModel, loadTopic, scopeContext, buildMessages, streamChat, checkAbort, abortError } from './core.js';
 import { TopicStore } from './store.js';
 import { element, aiIcon, uiIcon, renderMarkdown, htmlToText } from './render.js';
-import { SHARE_THEMES, shareCard, shareTime, renderShareImage, preparePost, postCard, measurePost } from './share.js';
+import { SHARE_THEMES, shareCard, shareTime, renderShareImage, preparePost, postCard, measurePost, modelImage, pool } from './share.js';
 import styles from './style.css';
 
 const PREFIX = 'linuxdo-ai:v1:';
@@ -189,7 +189,11 @@ const deepseekField = field('模型', deepseekModel);
 const saveButton = element('button', { type: 'submit', class: 'primary', text: '保存' });
 const testButton = element('button', { type: 'button', class: 'quiet', text: '模型测速', onClick: () => void testModel() });
 const testResult = element('div', { class: 'test-result', 'aria-live': 'polite', hidden: true });
-settings.append(field('供应商', providerSelect), endpointField, field('API Key', keyInput), deepseekField, modelField,
+const imagesInput = element('input', { type: 'checkbox', 'aria-label': '发送帖子图片', onChange: () => { imagesTouched = true; } });
+const imagesNote = element('span', { class: 'check-note', text: '该模型不支持图片', hidden: true });
+const imagesField = element('label', { class: 'field check-field', title: `把所选范围内的帖子图片按楼层顺序发给模型，最多 ${MAX_IMAGES} 张。需要模型支持图片输入。` },
+  [imagesInput, element('span', { text: '发送帖子图片' }), imagesNote]);
+settings.append(field('供应商', providerSelect), endpointField, field('API Key', keyInput), deepseekField, modelField, imagesField,
   element('div', { class: 'actions settings-actions' }, [testButton, saveButton]), testResult);
 function savedProvider() {
   if (!state.config.endpoint) return 'deepseek';
@@ -205,6 +209,23 @@ function showProviderFields() {
   modelField.hidden = modelInput.disabled = official && deepseekModel.value !== 'custom';
   deepseekField.hidden = !official;
   deepseekModel.disabled = !official;
+  refreshImagesField();
+}
+// 表单中正在填写的接口和模型，用于判断能否发送图片；校验在保存时进行。
+function draftTarget() {
+  const official = providerSelect.value === 'deepseek';
+  return { endpoint: official ? DEEPSEEK.endpoint : endpointInput.value.trim(), model: (official && deepseekModel.value !== 'custom' ? deepseekModel.value : modelInput.value).trim() };
+}
+// 没有手动改过勾选时：接口和模型与已保存的相同则沿用保存的选择，否则按模型给默认值；不支持图片的模型强制关闭。
+let imagesTouched = false;
+function refreshImagesField() {
+  const target = draftTarget(), blocked = imagesUnsupported(target);
+  let saved = false;
+  try { saved = normalizeEndpoint(target.endpoint) === normalizeEndpoint(state.config.endpoint) && target.model === state.config.model; } catch { /* 地址未填完时按新模型处理。 */ }
+  if (blocked) imagesTouched = false;
+  if (!imagesTouched) imagesInput.checked = sendsImages(saved ? state.config : target);
+  imagesInput.disabled = blocked || Boolean(state.probe);
+  imagesNote.hidden = !blocked;
 }
 let reuseSavedKey = false;
 function canReuseKey() {
@@ -218,7 +239,8 @@ function refreshKeyField() {
   keyInput.placeholder = reusable ? '已保存，留空继续使用' : '填写 API Key';
 }
 providerSelect.addEventListener('change', () => { reuseSavedKey = false; keyInput.value = ''; showProviderFields(); refreshKeyField(); setStatus(''); });
-endpointInput.addEventListener('input', refreshKeyField);
+endpointInput.addEventListener('input', () => { refreshKeyField(); refreshImagesField(); });
+modelInput.addEventListener('input', refreshImagesField);
 deepseekModel.addEventListener('change', () => { showProviderFields(); if (!modelField.hidden) modelInput.focus(); });
 settings.addEventListener('input', () => { testResult.hidden = true; });
 function draftConfig() {
@@ -231,6 +253,7 @@ function draftConfig() {
   if (isDeepSeek(config) || (config.endpoint === state.config.endpoint && config.model === state.config.model)) {
     config.effort = selectedEffort({ ...config, effort: state.config.effort });
   }
+  config.images = !imagesUnsupported(config) && imagesInput.checked;
   return config;
 }
 settings.addEventListener('submit', event => {
@@ -357,7 +380,7 @@ function updateSendButton() {
 function submitQuestion() { return send(questionInput.value.trim() || SUMMARY_PROMPT); }
 
 function setTesting(busy) {
-  for (const input of [providerSelect, endpointInput, keyInput, modelInput, deepseekModel, saveButton]) input.disabled = busy;
+  for (const input of [providerSelect, endpointInput, keyInput, modelInput, deepseekModel, imagesInput, saveButton]) input.disabled = busy;
   testButton.textContent = busy ? '停止测速' : '模型测速';
   testResult.setAttribute('aria-busy', String(busy));
   if (!busy) showProviderFields();
@@ -480,7 +503,7 @@ function setView(view) {
     providerSelect.value = savedProvider();
     endpointInput.value = state.config.endpoint || ''; keyInput.value = ''; modelInput.value = state.config.model || '';
     deepseekModel.value = DEEPSEEK.models.includes(state.config.model) ? state.config.model : state.config.model && savedProvider() === 'deepseek' ? 'custom' : DEEPSEEK.models[0];
-    showProviderFields(); refreshKeyField(); keyInput.focus();
+    imagesTouched = false; showProviderFields(); refreshKeyField(); keyInput.focus();
   } else { keyInput.value = ''; if (state.open) questionInput.focus(); resizeComposer(); if (returning) restoreScroll(); }
 }
 function openPanel(instant = false) {
@@ -786,7 +809,8 @@ function readTopic(force = false) {
   if (!state.topicId) return null;
   if (state.read?.topicId === state.topicId && !force) return state.read;
   state.read?.controller.abort();
-  const read = { topicId: state.topicId, controller: new AbortController(), data: null, error: null, done: false, waiters: new Set() };
+  // images 缓存已下载的帖子图片（网址 → data URL 或 null），随这次读取一起失效。
+  const read = { topicId: state.topicId, controller: new AbortController(), data: null, error: null, done: false, waiters: new Set(), images: new Map() };
   const notify = () => {
     for (const resolve of read.waiters) resolve();
     read.waiters.clear();
@@ -827,6 +851,31 @@ async function contextFor(task, current) {
   }
 }
 
+// 发送时才下载所选范围内的帖子图片，按楼层顺序最多 MAX_IMAGES 张，同一次读取内缓存，追问和重新生成不重复下载。
+// 读取失败的图片只留文字占位，不阻止发送。
+async function postImages(task, context, current) {
+  const signal = task.controller.signal;
+  const cache = state.read?.topicId === task.topicId ? state.read.images : new Map();
+  const wanted = context.images.slice(0, MAX_IMAGES), found = new Array(wanted.length).fill(null);
+  let loaded = 0;
+  const show = () => { if (current()) setStatus(`正在读取图片 ${loaded}/${wanted.length}…`); };
+  show();
+  await pool(wanted.map((image, index) => async () => {
+    if (!cache.has(image.url)) {
+      cache.set(image.url, fetchImage(image.url, signal).then(blob => modelImage(blob)).catch(error => {
+        if (error?.name !== 'AbortError') return null;
+        cache.delete(image.url); throw error;
+      }));
+    }
+    const data = await cache.get(image.url);
+    if (data) found[index] = { label: image.label, data };
+    loaded++; show();
+  }), 4);
+  checkAbort(signal);
+  const images = found.filter(Boolean);
+  return { images, failed: wanted.length - images.length, skipped: context.images.length - wanted.length };
+}
+
 async function send(rawQuestion, replaceLast = false) {
   const question = String(rawQuestion || '').trim();
   if (!question || state.task || !state.session || !state.topicId) return;
@@ -837,15 +886,19 @@ async function send(rawQuestion, replaceLast = false) {
   const task = { topicId: state.topicId, record: state.record, session: state.session, controller: new AbortController(), lastSave: 0 };
   state.task = task; refreshControls();
   const current = () => state.task === task && state.topicId === task.topicId && topicIdFromUrl(location.href) === task.topicId;
-  let answer, thinkStart = 0;
+  let answer, thinkStart = 0, pictures = { images: [], failed: 0, skipped: 0 };
   const saveSoon = () => { if (Date.now() - task.lastSave > 1200) { task.lastSave = Date.now(); persist(task.record, task.topicId); } };
   try {
     const context = await contextFor(task, current);
     checkAbort(task.controller.signal);
     if (!current()) return;
+    if (sendsImages(config) && context.images.length) {
+      pictures = await postImages(task, context, current);
+      if (!current()) return;
+    }
     task.record.title = context.title;
     const history = replaceLast ? task.session.messages.slice(0, -2) : task.session.messages;
-    const messages = buildMessages(context, history, question);
+    const messages = buildMessages(context, history, question, pictures.images);
     const replaced = replaceLast ? task.session.messages.at(-2)?.id : null;
     if (replaceLast) task.session.messages.splice(-2);
     const ask = { id: uuid(), role: 'user', content: question, status: 'complete', createdAt: Date.now() };
@@ -860,7 +913,8 @@ async function send(rawQuestion, replaceLast = false) {
     pinQuestion(nodes.get(ask.id).article, nodes.get(answer.id).article); chatScroll = null;
     // 定位完成后再加入场动画，避免位移影响置顶计算。
     for (const id of [ask.id, answer.id]) nodes.get(id).article.classList.add('enter');
-    setStatus(`已读取 ${context.count}/${context.total} 帖，正在生成…`);
+    const notes = [pictures.failed && `${pictures.failed} 张读取失败`, pictures.skipped && `另有 ${pictures.skipped} 张超出 ${MAX_IMAGES} 张上限未发送`].filter(Boolean);
+    setStatus(`已读取 ${context.count}/${context.total} 帖${pictures.images.length || notes.length ? `、${pictures.images.length} 张图` : ''}${notes.length ? `（${notes.join('，')}）` : ''}，正在生成…`);
     await streamChat({ config, messages, request: options => GM_xmlhttpRequest(options), signal: task.controller.signal,
       onDelta: (_delta, content) => {
         if (!current()) { task.controller.abort(); return; }
@@ -880,7 +934,8 @@ async function send(rawQuestion, replaceLast = false) {
     if (current()) setStatus('');
   } catch (error) {
     const stopped = error.name === 'AbortError';
-    const message = stopped ? '已停止生成。' : String(error.message || '请求失败。').split(config.key).join('[已隐藏]');
+    let message = stopped ? '已停止生成。' : String(error.message || '请求失败。').split(config.key).join('[已隐藏]');
+    if (!stopped && pictures.images.length && /HTTP 4(?:00|13|22)|image|vision|multimodal|图片/i.test(message)) message += ' 当前模型可能不接受图片，可在模型设置中关闭“发送帖子图片”。';
     if (answer) { answer.status = stopped ? 'stopped' : 'error'; answer.error = message; }
     if (current()) setStatus(answer ? '' : message, !stopped && !answer);
   } finally {

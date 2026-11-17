@@ -197,7 +197,19 @@ async function inlineImage(blob, maxWidth) {
     return { src: canvas.toDataURL(alpha ? 'image/png' : 'image/jpeg', 0.88), width, height };
   } finally { bitmap.close(); }
 }
-async function pool(tasks, size) {
+// 发给视觉模型的图片：长边不超过 1280px，统一转 JPEG 控制请求体积，透明处垫白底。
+export async function modelImage(blob, maxSide = 1280) {
+  const bitmap = await createImageBitmap(blob);
+  try {
+    const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height));
+    const width = Math.max(1, Math.round(bitmap.width * scale)), height = Math.max(1, Math.round(bitmap.height * scale));
+    const canvas = document.createElement('canvas'); canvas.width = width; canvas.height = height;
+    const context = canvas.getContext('2d');
+    context.fillStyle = '#ffffff'; context.fillRect(0, 0, width, height); context.drawImage(bitmap, 0, 0, width, height);
+    return canvas.toDataURL('image/jpeg', 0.85);
+  } finally { bitmap.close(); }
+}
+export async function pool(tasks, size) {
   let next = 0;
   await Promise.all(Array.from({ length: Math.min(size, tasks.length) }, async () => { while (next < tasks.length) await tasks[next++](); }));
 }
