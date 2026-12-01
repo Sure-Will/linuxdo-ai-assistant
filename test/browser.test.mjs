@@ -198,6 +198,72 @@ test('DeepSeek 官方预置可直接保存和调用，首次设置没有说明�
   assert.ok(!Object.hasOwn(custom, 'reasoning_effort') && !Object.hasOwn(custom, 'thinking'), '切换通用供应商不沿用 DeepSeek 思考参数');
 });
 
+test('联网搜索默认关闭，仅 DeepSeek Flash 可开启，搜索过程与引用来源可回看', async t => {
+  const page = await setup(t);
+  await page.getByLabel('API Key', { exact: true }).fill('fixture-deepseek-key');
+  await page.getByRole('button', { name: '保存', exact: true }).click();
+  const toggle = page.getByRole('button', { name: '联网搜索', exact: true });
+  assert.equal(await toggle.isVisible(), true);
+  assert.equal(await toggle.getAttribute('aria-pressed'), 'false', '默认关闭');
+  await summary(page).click(); await done(page);
+  assert.ok(!Object.hasOwn(await page.evaluate(() => fixture.requests.at(-1).payload), 'tools'), '关闭时不声明联网工具');
+  assert.equal(await page.locator('#linuxdo-ai-root .search-trace').isHidden(), true);
+
+  await toggle.click();
+  assert.equal(await toggle.getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.evaluate(() => GM_getValue('linuxdo-ai:v1:config').search), true, '选择保存在模型配置里');
+  await page.evaluate(() => fixture.setMode('search-slow'));
+  await input(page).fill('分批读取有官方说明吗？'); await input(page).press('Enter');
+  const trace = page.locator('#linuxdo-ai-root .message.assistant').last().locator('.search-trace');
+  await trace.locator('summary', { hasText: '正在搜索：长帖 分批读取、Discourse posts.json' }).waitFor();
+  assert.equal(await page.locator('#linuxdo-ai-root .message.assistant').last().getAttribute('data-searching'), '');
+  assert.equal(await toggle.isDisabled(), true, '生成中不能切换');
+  await done(page);
+  const payload = await page.evaluate(() => fixture.requests.at(-1).payload);
+  assert.deepEqual(payload.tools, [{ type: 'deepseek_web_search' }]);
+  assert.match(payload.messages[0].content, /可以联网搜索/);
+  assert.equal(await trace.locator('summary').innerText(), '已联网搜索 · 引用 1 个网页');
+  assert.equal(await trace.getAttribute('open'), null, '默认收起');
+  await trace.locator('summary').click();
+  assert.equal(await trace.locator('.search-queries').innerText(), '搜索词：长帖 分批读取、Discourse posts.json');
+  const links = await trace.locator('a').evaluateAll(nodes => nodes.map(node => [node.textContent, node.getAttribute('href'), node.target, node.rel, node.nextElementSibling.textContent]));
+  assert.deepEqual(links, [
+    ['分批读取指南', 'https://example.test/guide', '_blank', 'noopener noreferrer', '示例文档 · 2026-11-20'],
+    ['Discourse API 说明', 'https://other.example.test/api', '_blank', 'noopener noreferrer', 'other.example.test'],
+  ], '引用排前，不安全网址不显示，没有站点名时显示域名');
+  assert.equal(await trace.locator('ol li').count(), 1);
+  await page.screenshot({ path: path.join(resultsDir, 'search-sources.png') });
+
+  await page.reload(); await page.locator('#linuxdo-ai-topic-button').click();
+  assert.equal(await page.locator('#linuxdo-ai-root .message.assistant').last().locator('.search-trace summary').innerText(), '已联网搜索 · 引用 1 个网页', '刷新后仍可回看来源');
+  assert.equal(await toggle.getAttribute('aria-pressed'), 'true', '刷新后保持开启');
+  await readAll(page);
+
+  await openSettings(page);
+  await page.getByLabel('模型', { exact: true }).selectOption('deepseek-v4-pro');
+  await page.getByRole('button', { name: '保存', exact: true }).click();
+  assert.equal(await toggle.isHidden(), true, 'V4 Pro 不支持联网工具');
+  await input(page).fill('换模型追问'); await input(page).press('Enter'); await done(page);
+  assert.ok(!Object.hasOwn(await page.evaluate(() => fixture.requests.at(-1).payload), 'tools'));
+  await openSettings(page);
+  await page.getByLabel('模型', { exact: true }).selectOption('deepseek-flash');
+  await page.getByRole('button', { name: '保存', exact: true }).click();
+  assert.equal(await toggle.getAttribute('aria-pressed'), 'true', '换回 Flash 沿用原选择');
+  await openSettings(page); await configure(page);
+  assert.equal(await toggle.isHidden(), true, '自定义接口不显示');
+
+  // 最窄面板里输入框下方三个按钮和发送按钮不溢出。
+  await openSettings(page);
+  await page.getByLabel('供应商', { exact: true }).selectOption('deepseek');
+  await page.getByLabel('API Key', { exact: true }).fill('fixture-deepseek-key');
+  await page.getByRole('button', { name: '保存', exact: true }).click();
+  await page.setViewportSize({ width: 360, height: 700 });
+  await toggle.waitFor();
+  const overflow = await page.locator('#linuxdo-ai-root .composer-actions').evaluate(node => node.scrollWidth - node.clientWidth);
+  assert.ok(overflow <= 0, `输入框工具栏溢出 ${overflow}px`);
+  await page.screenshot({ path: path.join(resultsDir, 'search-toggle-narrow.png') });
+});
+
 test('工具栏隐藏时保留窄屏图标入口，短窗口设置仍可保存', async t => {
   const page = await setup(t);
   await page.getByRole('button', { name: '关闭 AI 面板', exact: true }).click();
@@ -398,7 +464,7 @@ test('导出图片入口在三个点右侧，生成浅色和深色 PNG，可复�
   for (const [label, rgb, file] of [['浅色', [255, 255, 255], 'export-light.png'], ['深色', [30, 30, 30], 'export-dark.png']]) {
     await page.getByRole('button', { name: label, exact: true }).click();
     await page.locator(`#linuxdo-ai-root .export-preview[aria-busy="false"] canvas[aria-label*="${label}"]`).waitFor();
-    assert.equal(await canvas.evaluate(node => node.width), 750, '375px 卡片按 2 倍像素输出');
+    assert.equal(await canvas.evaluate(node => node.width), 1125, '375px 卡片按 3 倍像素输出，手机铺满屏幕也清晰');
     assert.deepEqual(await canvas.evaluate(node => [...node.getContext('2d').getImageData(4, 4, 1, 1).data.slice(0, 3)]), rgb, '画布未被污染且背景正确');
     const [download] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: '保存图片', exact: true }).click()]);
     assert.match(download.suggestedFilename(), /^linuxdo-1001-\d{8}-\d{4}\.png$/);
@@ -413,6 +479,60 @@ test('导出图片入口在三个点右侧，生成浅色和深色 PNG，可复�
   assert.equal(await page.locator('#linuxdo-ai-root .brand strong').innerText(), '话题总结');
   await openSettings(page);
   assert.equal(await exportButton.isVisible(), false, '设置页不显示导出入口');
+});
+
+// 把捕获到的分享卡片挂进页面读取计算样式；checks 为 { 名称: [选择器, 样式属性] }。
+const shareStyle = (page, checks) => page.evaluate(checks => {
+  const host = document.createElement('div'); document.body.append(host);
+  const root = host.attachShadow({ mode: 'open' }); root.innerHTML = window.shareMarkup.at(-1);
+  try {
+    return Object.fromEntries(Object.entries(checks).map(([name, [selector, property]]) => {
+      const node = root.querySelector(selector); return [name, node ? getComputedStyle(node)[property] ?? null : null];
+    }));
+  } finally { host.remove(); }
+}, checks);
+const opaqueBottom = canvas => canvas.evaluate(node => [...node.getContext('2d').getImageData(0, node.height - 1, node.width, 1).data].every((value, i) => i % 4 !== 3 || value === 255));
+
+test('分享图按 3 倍输出并取 2 倍原图，提问与回答主次分明，表格与页脚清楚，底边没有透明条', async t => {
+  const page = await setup(t); await configure(page); await captureShare(page);
+  await summary(page).click(); await done(page);
+  await input(page).fill('谁更谨慎？'); await input(page).press('Enter'); await done(page);
+  await page.getByRole('button', { name: '导出图片', exact: true }).click();
+  const canvas = page.locator('#linuxdo-ai-root .export-preview[aria-busy="false"] canvas');
+  await canvas.waitFor();
+  assert.equal(await canvas.evaluate(node => node.width), 1125);
+  const chat = await shareStyle(page, {
+    ask: ['.share-ask', 'backgroundColor'], askBar: ['.share-ask', 'borderLeftWidth'], answer: ['.share-answer .share-body', 'backgroundColor'],
+    text: ['.share-body p', 'fontSize'], cell: ['.share-body td', 'borderLeftWidth'], headRule: ['.share-body th', 'borderBottomWidth'],
+    foot: ['.share-foot', 'fontSize'], link: ['.share-link', 'fontSize'], wrap: ['.share-body li', 'textWrap'], wrapStyle: ['.share-body li', 'textWrapStyle'],
+  });
+  assert.equal(chat.ask, 'rgba(0, 0, 0, 0)', '提问不加底色'); assert.equal(chat.askBar, '3px', '提问用细线引出');
+  assert.equal(chat.answer, 'rgb(245, 245, 245)', '回答放在卡片里');
+  assert.equal(chat.text, '15px');
+  assert.equal(chat.cell, '0px', '表格不画竖线'); assert.equal(chat.headRule, '1px', '表头下保留一条横线');
+  assert.equal(chat.foot, '12px'); assert.equal(chat.link, '12px', '页脚链接不小于 12px');
+  assert.match(`${chat.wrap} ${chat.wrapStyle}`, /pretty/, '中文换行避免单字成行');
+  assert.ok(await opaqueBottom(canvas), '对话图底边不透明');
+
+  await page.evaluate(() => { fixture.setMode('hd-post'); fixture.imageRequests.length = 0; window.shareMarkup.length = 0; });
+  await page.getByRole('button', { name: '关闭 AI 面板', exact: true }).click();
+  await page.locator('main .linuxdo-ai-post-export').nth(1).click();
+  await page.waitForFunction(() => window.shareMarkup.some(markup => markup.includes('share-post')));
+  await canvas.waitFor();
+  const hd = await page.evaluate(() => fixture.imageRequests.filter(url => url.includes('/hd/')).map(url => new URL(url, location.href).pathname));
+  assert.deepEqual(hd, ['/fixture-image/hd/1380.png'], '正文图取 srcset 里 2 倍的版本');
+  const post = await page.evaluate(() => {
+    const card = new DOMParser().parseFromString(window.shareMarkup.at(-1), 'text/html').body.firstElementChild;
+    return { image: card.querySelector('.share-image')?.getAttribute('width'), avatar: card.querySelector('.share-avatar')?.getAttribute('width'),
+      order: [...card.children].map(node => node.className).filter(Boolean) };
+  });
+  assert.equal(post.image, '1005', '正文图按 335px 显示宽度的 3 倍缩放');
+  assert.equal(post.avatar, '40');
+  assert.deepEqual(post.order, ['share-head', 'share-title', 'share-rule', 'share-author', 'share-post', 'share-rule share-foot-rule', 'share-foot'], '标题与作者之间有分隔线');
+  assert.equal((await shareStyle(page, { body: ['.share-post .share-body', 'backgroundColor'] })).body, 'rgba(0, 0, 0, 0)', '帖子正文直接放在背景上');
+  assert.ok(await opaqueBottom(canvas), '帖子图底边不透明');
+  const [file] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: '保存图片', exact: true }).click()]);
+  await file.saveAs(path.join(resultsDir, 'post-hd-light.png'));
 });
 
 test('帖子操作栏常驻点赞、回复、收藏、图片、Boost、更多，原生状态与新楼层保持正常', async t => {
@@ -566,7 +686,7 @@ test('每楼常驻图片按钮可直接导出，重绘后补回，导出时图�
   await canvas.waitFor();
   assert.deepEqual(await page.evaluate(() => fixture.calls.filter(path => path.startsWith('/posts/'))), ['/posts/2.json'], '只读取被点击的这一楼');
   const images = await page.evaluate(() => fixture.imageRequests);
-  assert.ok(images.some(url => url.includes('/fixture-image/emoji/')) && images.some(url => url.includes('/fixture-image/avatar/96.png')), '同站 emoji 与头像直接读取');
+  assert.ok(images.some(url => url.includes('/fixture-image/emoji/')) && images.some(url => url.includes('/fixture-image/avatar/144.png')), '同站 emoji 与头像直接读取，头像按 3 倍取 144 尺寸');
   assert.ok(images.filter(url => url === 'https://cdn.example.test/optimized/table.png').length >= 2, '跨域图片在 CORS 失败后改用油猴请求');
   assert.equal(images.filter(url => url.includes('/original/')).length, 0, '只取正文中显示的优化图');
   assert.equal(await page.evaluate(() => window.fixturePostXss), undefined, '帖子里的脚本与事件不执行');
@@ -612,7 +732,7 @@ test('长帖分享图默认只保留开头，可切换完整长图，超出单�
   const cut = parseInt(brief.clip, 10);
   assert.ok(Math.abs(cut - 1200) <= 240, `截断在约 1200px 处（实际 ${cut}px）`);
   const briefHeight = await canvas.evaluate(node => node.height);
-  assert.ok(briefHeight < 2 * 1700, `只保留开头的图片高度适中（${briefHeight}px）`);
+  assert.ok(briefHeight < 3 * 1700, `只保留开头的图片高度适中（${briefHeight}px）`);
   const [briefFile] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: '保存图片', exact: true }).click()]);
   await briefFile.saveAs(path.join(resultsDir, 'post-long-brief.png'));
   await page.getByRole('button', { name: '导出完整长图', exact: true }).click();

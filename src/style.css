@@ -85,13 +85,24 @@ table { width: 100%; border-collapse: collapse; margin: 12px 0; font-size: 12px;
 td, th { border: 1px solid var(--ai-line); padding: 6px 8px; text-align: left; }
 th { background: var(--ai-soft); }
 /* 思考过程默认弱化显示，思考阶段限制高度并在框内跟随最新内容。 */
-.thinking { margin-bottom: 8px; }
-.thinking summary { display: inline-flex; align-items: center; gap: 4px; min-height: 28px; border-radius: 6px; font-size: 12px; color: var(--ai-muted); cursor: pointer; list-style: none; user-select: none; }
-.thinking summary::-webkit-details-marker { display: none; }
-.thinking summary:focus-visible { outline: 2px solid var(--ai-accent); outline-offset: 2px; }
-@media (hover: hover) { .thinking summary:hover { color: var(--ai-text); } }
-.thinking summary .ui-icon { width: 13px; height: 13px; rotate: -90deg; }
-.thinking[open] summary .ui-icon { rotate: 0deg; }
+.thinking, .search-trace { margin-bottom: 8px; }
+.thinking summary, .search-trace summary { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; min-height: 28px; border-radius: 6px; font-size: 12px; color: var(--ai-muted); cursor: pointer; list-style: none; user-select: none; }
+.thinking summary::-webkit-details-marker, .search-trace summary::-webkit-details-marker { display: none; }
+.thinking summary:focus-visible, .search-trace summary:focus-visible { outline: 2px solid var(--ai-accent); outline-offset: 2px; }
+@media (hover: hover) { .thinking summary:hover, .search-trace summary:hover { color: var(--ai-text); } }
+.thinking summary .ui-icon, .search-trace summary .ui-icon { flex: none; width: 13px; height: 13px; }
+.thinking summary .ui-icon, .search-trace summary .ui-icon-down { rotate: -90deg; }
+.thinking[open] summary .ui-icon, .search-trace[open] summary .ui-icon-down { rotate: 0deg; }
+/* 联网搜索：标题过长时截断，展开后列出搜索词和网页，被引用的网页按序号排在前面。 */
+.search-trace summary span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.search-list { margin: 4px 0 6px; padding-left: 12px; border-left: 2px solid var(--ai-line); max-height: 260px; overflow-y: auto; font-size: 12px; line-height: 1.6; color: var(--ai-muted); }
+.search-list p { margin: 0 0 6px; overflow-wrap: anywhere; }
+.search-list .search-caption { margin-top: 8px; }
+.search-sources { margin: 0; padding-left: 18px; }
+.search-sources li { margin-bottom: 6px; }
+.search-sources a { color: var(--ai-text); text-decoration: none; overflow-wrap: anywhere; }
+@media (hover: hover) { .search-sources a:hover { color: var(--ai-accent); text-decoration: underline; text-underline-offset: 3px; } }
+.search-meta { display: block; font-size: 11px; overflow-wrap: anywhere; }
 .thinking-text { margin: 4px 0 6px; padding-left: 12px; border-left: 2px solid var(--ai-line); font-size: 12px; line-height: 1.75; color: var(--ai-muted); white-space: pre-wrap; overflow-wrap: anywhere; }
 .message[data-thinking] .thinking-text { max-height: 220px; overflow-y: auto; }
 .message-note { font-size: 12px; margin-top: 8px; color: var(--ai-muted); overflow-wrap: anywhere; }
@@ -105,16 +116,18 @@ textarea { min-height: 40px; max-height: 160px; padding: 9px 10px; resize: none;
 textarea:focus-visible { outline: none; }
 .composer-actions { justify-content: space-between; padding: 10px 2px 2px; }
 .composer-tools { min-width: 0; gap: 0; }
-.scope-button, .effort-button, .refresh-action { display: flex; align-items: center; gap: 6px; padding: 8px; font-size: 12px; white-space: nowrap; }
-.scope-button, .effort-button { color: var(--ai-muted); }
-.scope-button .ui-icon, .effort-button .ui-icon { width: 13px; height: 13px; }
+.scope-button, .effort-button, .search-button, .refresh-action { display: flex; align-items: center; gap: 6px; padding: 8px; font-size: 12px; white-space: nowrap; }
+.scope-button, .effort-button, .search-button { color: var(--ai-muted); }
+.scope-button .ui-icon, .effort-button .ui-icon, .search-button .ui-icon { width: 13px; height: 13px; }
+.search-button { gap: 4px; }
+.search-button[aria-pressed="true"] { color: var(--ai-accent); background: color-mix(in srgb, var(--ai-accent) 12%, transparent); }
 .refresh-action .ui-icon { width: 15px; height: 15px; }
 .send-slot { display: grid; flex: none; border-radius: 8px; background: var(--ai-accent); color: #fff; }
 @media (hover: hover) { .send-slot:has(button:not(:disabled):hover) { background: color-mix(in srgb, var(--ai-accent) 88%, #000); } }
 .send-slot > .send-button { grid-area: 1 / 1; width: 40px; padding: 8px; background: transparent; }
 .send-button:disabled { opacity: 1; color: var(--ai-muted); background: color-mix(in srgb, var(--ai-text) 8%, var(--ai-bg)); }
 .typing { display: none; align-items: center; gap: 5px; height: 26px; }
-.message[data-status="generating"]:has(.body:empty):has(.thinking[hidden]) .typing { display: flex; }
+.message[data-status="generating"]:has(.body:empty):has(.thinking[hidden]):has(.search-trace[hidden]) .typing { display: flex; }
 .typing i { width: 5px; height: 5px; border-radius: 50%; background: var(--ai-muted); opacity: .35; }
 .latest { position: absolute; left: 50%; translate: -50% 0; bottom: calc(var(--ai-composer-height, 114px) + 10px); display: grid; place-items: center; width: 32px; height: 32px; min-height: 32px; padding: 0; border: 1px solid var(--ai-line); border-radius: 50%; color: var(--ai-muted); background: var(--ai-bg); box-shadow: 0 2px 8px #0002; }
 .latest .ui-icon { width: 16px; height: 16px; }
@@ -203,7 +216,8 @@ select { padding: 8px 10px; min-height: 40px; background: var(--ai-bg); border: 
   .swap-in { animation: ai-swap .18s var(--ai-ease); }
   .typing i { animation: ai-dot 1.2s ease-in-out infinite; }
   .thinking summary .ui-icon { transition: rotate .15s var(--ai-ease); }
-  .message[data-thinking] .thinking summary span { animation: ai-breathe 1.6s ease-in-out infinite; }
+  .message[data-thinking] .thinking summary span, .message[data-searching] .search-trace summary span { animation: ai-breathe 1.6s ease-in-out infinite; }
+  .search-trace summary .ui-icon-down { transition: rotate .15s var(--ai-ease); }
   .typing i:nth-child(2) { animation-delay: .15s; }
   .typing i:nth-child(3) { animation-delay: .3s; }
 }

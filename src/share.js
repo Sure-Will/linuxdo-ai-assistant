@@ -1,76 +1,92 @@
 import { element, aiIcon, uiIcon, renderMarkdown } from './render.js';
 
-// 版式参照 FluxDO 的 AI 分享图：375px 宽卡片，2 倍像素输出；只提供浅色与深色两种背景。
+// 版式参照 FluxDO 的 AI 分享图：375px 宽卡片，3 倍像素输出（宽 1125px，接近手机截图），在手机上铺满屏幕也清晰；只提供浅色与深色两种背景。
 export const SHARE_THEMES = Object.freeze({
   light: { label: '浅色', bg: '#ffffff', card: '#f5f5f5', fg: '#000000', accent: '#315ca8' },
   dark: { label: '深色', bg: '#1e1e1e', card: '#2d2d2d', fg: '#ffffff', accent: '#8ab4f8' },
 });
-const WIDTH = 375, SCALE = 2, MAX_CANVAS = 32_000;
+const WIDTH = 375, PADDING = 20, SCALE = 3, MAX_CANVAS = 32_000;
+// 帖子里的图片、emoji 与头像按输出倍率取图，避免文字清晰而图片发虚。
+const IMAGE_WIDTH = (WIDTH - PADDING * 2) * SCALE, EMOJI_SIZE = 64, AVATAR_SIZE = 40;
 // 长帖：正文超过约 3.5 屏手机高度时默认只保留开头约 1.8 屏，在附近的段落或图片结尾截断。
 export const LONG_POST = 2400;
 const BRIEF_POST = 1200, CUT_RANGE = 240;
 const mix = percent => `color-mix(in srgb, var(--fg) ${percent}%, transparent)`;
+// 间距只用 4 的倍数；正文 15px、辅助文字不小于 12px，缩到手机宽度后仍看得清。
 const shareStyles = `
-.share-card { width: ${WIDTH}px; padding: 20px; background: var(--bg); color: ${mix(85)}; font: 14px/1.6 -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif; -webkit-font-smoothing: antialiased; }
+.share-card { width: ${WIDTH}px; padding: 24px ${PADDING}px 20px; background: var(--bg); color: ${mix(84)}; font: 15px/1.75 -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif; -webkit-font-smoothing: antialiased; }
 .share-card, .share-card * { box-sizing: border-box; }
+.share-card :is(p, li, td, th, blockquote, h2, h3, h4, .share-title, .share-ask-text) { text-wrap: pretty; }
 .share-card .ui-icon, .share-card .linuxdo-ai-icon { flex: none; width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-.share-head { display: flex; align-items: center; gap: 8px; }
-.share-logo { flex: none; width: 28px; height: 28px; }
-.share-brand { font-size: 16px; font-weight: 600; color: ${mix(80)}; }
-.share-badge { margin-left: auto; display: flex; align-items: center; gap: 4px; font-size: 12px; color: ${mix(50)}; }
-.share-title { margin: 16px 0 12px; font-size: 16px; font-weight: 600; line-height: 1.4; color: ${mix(90)}; overflow-wrap: anywhere; }
-.share-head + :not(.share-title) { margin-top: 16px; }
+.share-head { display: flex; align-items: center; gap: 8px; min-height: 28px; }
+.share-logo { flex: none; width: 26px; height: 26px; }
+.share-brand { font-size: 15px; line-height: 1; font-weight: 650; letter-spacing: .04em; color: ${mix(82)}; }
+.share-badge { margin-left: auto; display: flex; align-items: center; gap: 4px; padding: 4px 10px; border-radius: 999px; background: ${mix(6)}; font-size: 12px; line-height: 1.4; color: ${mix(60)}; }
+.share-title { margin-top: 16px; font-size: 18px; font-weight: 650; line-height: 1.45; color: ${mix(92)}; overflow-wrap: anywhere; }
 .share-card .share-emoji { display: inline; width: 1.25em; height: 1.25em; margin: 0 1px; vertical-align: -0.25em; }
-.share-rule { height: 1px; background: ${mix(10)}; }
-.share-messages { padding: 12px 0 16px; }
-.share-message + .share-message { margin-top: 12px; }
-.share-role { display: flex; align-items: center; gap: 4px; margin-bottom: 6px; font-size: 12px; font-weight: 500; color: ${mix(60)}; }
-.share-body { padding: 12px; border-radius: 8px; background: var(--card); overflow-wrap: anywhere; }
-.share-body.plain { white-space: pre-wrap; }
+.share-rule { height: 1px; margin: 16px 0; background: ${mix(10)}; }
+.share-rule.share-foot-rule { margin: 20px 0 14px; }
+.share-label { display: flex; align-items: center; gap: 5px; margin-bottom: 4px; font-size: 12px; line-height: 1.5; font-weight: 500; color: ${mix(52)}; }
+.share-messages > * + * { margin-top: 16px; }
+.share-messages > .share-answer + .share-ask { margin-top: 28px; }
+/* 提问只用一条强调色细线，回答放在卡片里作为主体。 */
+.share-ask { padding: 2px 0 2px 12px; border-left: 3px solid color-mix(in srgb, var(--accent) 55%, transparent); }
+.share-ask-text { font-weight: 500; color: ${mix(90)}; white-space: pre-wrap; overflow-wrap: anywhere; }
+.share-answer .share-label { margin-bottom: 8px; }
+.share-body { overflow-wrap: anywhere; }
+.share-answer .share-body { padding: 16px; border-radius: 12px; background: var(--card); }
 .share-body > :first-child { margin-top: 0; }
 .share-body > :last-child, .share-body :is(blockquote, li, td, th, .share-quote, .share-details) > :last-child { margin-bottom: 0; }
-.share-body p { margin: 0 0 10px; }
-.share-body h2, .share-body h3, .share-body h4 { margin: 16px 0 8px; font-size: 15px; line-height: 1.5; font-weight: 650; color: ${mix(92)}; }
-.share-body ul, .share-body ol { margin: 8px 0 12px; padding-left: 22px; }
-.share-body li { margin-bottom: 4px; }
+.share-body p { margin: 0 0 12px; }
+.share-body :is(h2, h3, h4) { margin: 20px 0 8px; line-height: 1.5; font-weight: 650; color: ${mix(94)}; }
+.share-body h2 { font-size: 17px; }
+.share-body h3 { font-size: 16px; }
+.share-body h4 { font-size: 15px; }
+.share-body ul, .share-body ol { margin: 8px 0 12px; padding-left: 20px; }
+.share-body li { margin-bottom: 6px; padding-left: 2px; }
+.share-body li::marker { color: ${mix(45)}; }
 .share-body li p { margin-bottom: 4px; }
 .share-body a { color: var(--accent); text-decoration: none; }
-.share-body strong { color: ${mix(95)}; }
-.share-body code { font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; padding: 1px 4px; border-radius: 4px; background: ${mix(7)}; }
-.share-body pre { margin: 10px 0; padding: 10px; border-radius: 6px; background: ${mix(7)}; white-space: pre-wrap; }
-.share-body pre code { padding: 0; background: transparent; }
-.share-body blockquote { margin: 10px 0; padding: 2px 0 2px 10px; border-left: 2px solid ${mix(20)}; color: ${mix(65)}; }
-.share-body hr { margin: 14px 0; border: 0; border-top: 1px solid ${mix(12)}; }
-.share-body table { width: 100%; margin: 10px 0; border-collapse: collapse; font-size: 12px; }
-.share-body th, .share-body td { padding: 5px 6px; border: 1px solid ${mix(14)}; text-align: left; background: transparent; }
-.share-body th { background: ${mix(5)}; }
-.share-author { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
-.share-avatar { flex: none; width: 36px; height: 36px; border-radius: 50%; box-shadow: 0 0 0 1px ${mix(10)}; }
-.share-avatar.fallback { display: grid; place-items: center; background: ${mix(12)}; color: ${mix(70)}; font-size: 15px; font-weight: 600; }
-.share-author-text { flex: 1; min-width: 0; line-height: 1.45; }
-.share-floor { flex: none; align-self: flex-start; margin-top: 2px; padding: 1px 6px; border-radius: 4px; background: ${mix(7)}; color: ${mix(60)}; font-size: 11px; font-variant-numeric: tabular-nums; }
-.share-name { font-size: 14px; font-weight: 500; color: ${mix(85)}; overflow-wrap: anywhere; }
-.share-handle { font-size: 12px; color: ${mix(60)}; overflow-wrap: anywhere; }
-.share-post { padding: 12px 0 16px; }
-.share-body .share-image { display: block; max-width: 100%; height: auto; margin: 8px 0; border-radius: 6px; }
-.share-clip { position: relative; overflow: hidden; border-radius: 8px; }
-.share-clip::after { content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 72px; background: linear-gradient(color-mix(in srgb, var(--card) 0%, transparent), var(--card)); }
-.share-more { margin-top: 10px; font-size: 12px; text-align: center; color: ${mix(55)}; }
-.share-body .share-missing { display: block; margin: 8px 0; padding: 10px; border-radius: 6px; background: ${mix(6)}; color: ${mix(50)}; font-size: 12px; text-align: center; }
-.share-body .share-quote { margin: 10px 0; padding: 8px 10px; border-left: 2px solid ${mix(20)}; border-radius: 0 6px 6px 0; background: ${mix(4)}; }
-.share-body .share-quote-title { margin-bottom: 4px; font-size: 12px; color: ${mix(60)}; }
+.share-body strong { font-weight: 650; color: ${mix(96)}; }
+.share-body code { font: 13px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; padding: 1px 5px; border-radius: 5px; background: ${mix(7)}; }
+.share-body pre { margin: 12px 0; padding: 12px 14px; border-radius: 10px; background: ${mix(6)}; white-space: pre-wrap; }
+.share-body pre code { padding: 0; background: transparent; font-size: 12.5px; line-height: 1.65; }
+.share-body blockquote { margin: 12px 0; padding: 0 0 0 12px; border-left: 3px solid ${mix(16)}; color: ${mix(64)}; }
+.share-body hr { margin: 20px 0; border: 0; border-top: 1px solid ${mix(10)}; }
+/* 表格只保留横线，表头加深一条分隔，避免满格子线显得拥挤。 */
+.share-body table { width: 100%; margin: 12px 0; border-collapse: collapse; font-size: 13px; line-height: 1.6; font-variant-numeric: tabular-nums; }
+.share-body th, .share-body td { padding: 8px 12px 8px 0; border: 0; border-bottom: 1px solid ${mix(10)}; text-align: left; vertical-align: top; background: transparent; }
+.share-body :is(th, td):last-child { padding-right: 0; }
+.share-body th { font-weight: 600; color: ${mix(72)}; border-bottom-color: ${mix(24)}; }
+.share-body tr:last-child td { border-bottom: 0; }
+.share-author { display: flex; align-items: center; gap: 12px; }
+.share-avatar { flex: none; width: ${AVATAR_SIZE}px; height: ${AVATAR_SIZE}px; border-radius: 50%; box-shadow: 0 0 0 1px ${mix(8)}; }
+.share-avatar.fallback { display: grid; place-items: center; background: ${mix(10)}; color: ${mix(70)}; font-size: 16px; font-weight: 600; }
+.share-author-text { flex: 1; min-width: 0; }
+.share-name { font-size: 15px; line-height: 1.4; font-weight: 600; color: ${mix(90)}; overflow-wrap: anywhere; }
+.share-handle { margin-top: 2px; font-size: 12px; line-height: 1.5; color: ${mix(52)}; overflow-wrap: anywhere; }
+.share-floor { flex: none; padding: 2px 10px; border-radius: 999px; background: ${mix(6)}; color: ${mix(58)}; font-size: 12px; line-height: 1.5; font-variant-numeric: tabular-nums; }
+/* 帖子正文直接放在背景上，只有引用、代码、链接卡片带底色。 */
+.share-post { margin-top: 16px; }
+.share-body .share-image { display: block; max-width: 100%; height: auto; margin: 12px 0; border-radius: 10px; }
+.share-clip { position: relative; overflow: hidden; }
+.share-clip::after { content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 72px; background: linear-gradient(color-mix(in srgb, var(--bg) 0%, transparent), var(--bg)); }
+.share-more { margin-top: 4px; font-size: 12px; line-height: 1.5; text-align: center; color: ${mix(50)}; }
+.share-body .share-missing { display: block; margin: 12px 0; padding: 10px; border: 1px dashed ${mix(16)}; border-radius: 10px; color: ${mix(48)}; font-size: 13px; text-align: center; }
+.share-body .share-quote { margin: 12px 0; padding: 10px 12px; border-left: 3px solid ${mix(16)}; border-radius: 0 10px 10px 0; background: ${mix(5)}; }
+.share-body .share-quote-title { margin-bottom: 4px; font-size: 12px; line-height: 1.5; font-weight: 500; color: ${mix(55)}; }
 .share-body .share-quote blockquote { margin: 0; padding: 0; border: 0; color: inherit; }
-.share-body .share-onebox { margin: 10px 0; padding: 8px 10px; border: 1px solid ${mix(12)}; border-radius: 6px; }
-.share-body .share-onebox-title { font-weight: 600; color: ${mix(90)}; }
-.share-body .share-onebox-text { font-size: 12px; color: ${mix(65)}; }
-.share-body .share-onebox-host { font-size: 11px; color: ${mix(50)}; }
-.share-body .share-placeholder, .share-body .share-spoiler { padding: 0 4px; border-radius: 4px; background: ${mix(10)}; color: ${mix(55)}; font-size: 12px; }
+.share-body .share-onebox { margin: 12px 0; padding: 12px 14px; border: 1px solid ${mix(10)}; border-radius: 10px; line-height: 1.6; }
+.share-body .share-onebox-title { font-size: 14px; font-weight: 600; color: ${mix(90)}; }
+.share-body .share-onebox-text { margin-top: 2px; font-size: 13px; color: ${mix(62)}; }
+.share-body .share-onebox-host { margin-top: 4px; font-size: 12px; color: ${mix(48)}; }
+.share-body .share-placeholder, .share-body .share-spoiler { padding: 1px 6px; border-radius: 5px; background: ${mix(8)}; color: ${mix(55)}; font-size: 13px; }
 .share-body .share-details-summary { font-weight: 600; }
-.share-foot { padding-top: 12px; font-size: 11px; color: ${mix(60)}; }
-.share-foot-row { display: flex; align-items: center; gap: 4px; }
+.share-foot { font-size: 12px; line-height: 1.5; color: ${mix(55)}; }
+.share-foot-row { display: flex; align-items: center; gap: 6px; }
 .share-foot-row + .share-foot-row { margin-top: 6px; }
-.share-time { margin-left: auto; font-variant-numeric: tabular-nums; }
-.share-link { min-width: 0; font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.share-time { margin-left: auto; padding-left: 12px; font-variant-numeric: tabular-nums; }
+.share-link { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 `;
 
 const SVG = 'http://www.w3.org/2000/svg';
@@ -107,25 +123,28 @@ function frame({ theme, title, badge, middle, foot }) {
     element('style', { text: shareStyles }),
     element('div', { class: 'share-head' }, [logo(), element('span', { class: 'share-brand', text: 'LINUX DO' }), ...(badge ? [badge] : [])]),
     ...(titled ? [element('div', { class: 'share-title' }, [heading])] : []),
-    ...middle,
+    // 话题信息与下方内容用细线分开：对话图接问答，帖子图接作者行。
     element('div', { class: 'share-rule' }),
+    ...middle,
+    element('div', { class: 'share-rule share-foot-rule' }),
     element('div', { class: 'share-foot' }, foot),
   ]);
 }
 
 // messages: [{ role, content, model }]；多条时像 FluxDO 一样标注“提问 / AI 回复”。
+// 提问用细线引出、不加底色，回答放在卡片里，主次分明。
 export function shareCard({ title, topicId, messages, theme, time }) {
   const labeled = messages.length > 1;
   const items = messages.map(message => {
-    const user = message.role === 'user';
-    const body = user ? element('div', { class: 'share-body plain', text: clean(message.content) })
-      : element('div', { class: 'share-body' }, [renderMarkdown(clean(message.content))]);
-    const role = labeled ? element('div', { class: 'share-role' }, [user ? uiIcon('user') : aiIcon(),
-      element('span', { text: user ? '提问' : `AI 回复${message.model ? ` · ${message.model}` : ''}` })]) : null;
-    return element('div', { class: 'share-message' }, role ? [role, body] : [body]);
+    if (message.role === 'user') {
+      return element('div', { class: 'share-ask' }, [element('div', { class: 'share-label', text: '提问' }), element('div', { class: 'share-ask-text', text: clean(message.content) })]);
+    }
+    const body = element('div', { class: 'share-body' }, [renderMarkdown(clean(message.content))]);
+    const label = labeled ? element('div', { class: 'share-label' }, [aiIcon(), element('span', { text: `AI 回复${message.model ? ` · ${message.model}` : ''}` })]) : null;
+    return element('div', { class: 'share-answer' }, label ? [label, body] : [body]);
   });
   return frame({ theme, title, badge: element('span', { class: 'share-badge' }, [aiIcon(), element('span', { text: 'AI 助手' })]),
-    middle: [element('div', { class: 'share-rule' }), element('div', { class: 'share-messages' }, items)],
+    middle: [element('div', { class: 'share-messages' }, items)],
     foot: [
       element('div', { class: 'share-foot-row' }, [aiIcon(), element('span', { text: '由 Linux.do AI 阅读助手生成' }), element('span', { class: 'share-time', text: time })]),
       element('div', { class: 'share-foot-row' }, [uiIcon('link'), element('span', { class: 'share-link', text: `https://linux.do/t/${topicId}` })]),
@@ -140,6 +159,11 @@ const PLACEHOLDERS = { VIDEO: '[视频]', AUDIO: '[音频]', IFRAME: '[嵌入内
 const DROPPED = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'OBJECT', 'EMBED', 'FORM', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'CANVAS', 'svg']);
 const MAX_POST_IMAGES = 12;
 const placeholder = text => element('span', { class: 'share-placeholder', text });
+// Discourse 的正文图默认是约 690px 宽的缩略图，按 3 倍输出不够清晰：优先取 srcset 里 2 倍的版本，其次 1.5 倍。
+function shareImageUrl(node) {
+  const sizes = new Map((node.getAttribute('srcset') || '').split(',').map(item => item.trim().split(/\s+/)).filter(([url]) => url).map(([url, size]) => [size, url]));
+  return sizes.get('2x') || sizes.get('1.5x') || node.getAttribute('src') || '';
+}
 function postNodes(node, images) {
   const fragment = document.createDocumentFragment();
   for (const child of node.childNodes) {
@@ -152,7 +176,7 @@ function postNodes(node, images) {
     else if (has('poll')) fragment.append(placeholder('[投票]'));
     else if (has('spoiler') || has('spoiled')) fragment.append(element('span', { class: 'share-spoiler', text: '（剧透内容）' }));
     else if (tag === 'IMG') {
-      const url = child.getAttribute('src') || '', emoji = has('emoji');
+      const emoji = has('emoji'), url = emoji ? child.getAttribute('src') || '' : shareImageUrl(child);
       if (has('avatar') || has('site-icon') || !url) continue;
       const kind = emoji ? 'emoji' : 'image';
       if (kind === 'image' && images.filter(item => item.kind === 'image').length >= MAX_POST_IMAGES) { fragment.append(element('span', { class: 'share-placeholder share-picture', text: '[图片]' })); continue; }
@@ -185,7 +209,7 @@ function postNodes(node, images) {
   return fragment;
 }
 
-// 图片按卡片宽度的 2 倍缩放后转成 data URL；PNG、GIF、WebP 保留透明，其余用 JPEG 控制体积。
+// 图片按显示宽度乘输出倍率缩放后转成 data URL；PNG、GIF、WebP 保留透明，其余用 JPEG 控制体积。
 async function inlineImage(blob, maxWidth) {
   const bitmap = await createImageBitmap(blob);
   try {
@@ -223,7 +247,8 @@ export async function preparePost(post, { fetchImage, onProgress = () => {}, tit
   const body = element('div', { class: 'share-body' }, [postNodes(parse(post.cooked), images)]);
   const emoji = new Map();
   let avatar = null, loaded = 0;
-  const avatarUrl = typeof post.avatar_template === 'string' ? post.avatar_template.replace('{size}', '96') : '';
+  // 头像显示 40px，按 3 倍取 Discourse 的 144 尺寸（服务端会跳转到最接近的已有尺寸）。
+  const avatarUrl = typeof post.avatar_template === 'string' ? post.avatar_template.replace('{size}', '144') : '';
   const load = (url, maxWidth) => {
     const target = new URL(url, location.href);
     if (!['https:', 'http:'].includes(target.protocol)) throw new Error('unsupported image');
@@ -235,7 +260,7 @@ export async function preparePost(post, { fetchImage, onProgress = () => {}, tit
   };
   const tasks = images.map(item => () => step(async () => {
     try {
-      const promise = item.kind === 'emoji' ? (emoji.get(item.url) || emoji.set(item.url, load(item.url, 40)).get(item.url)) : load(item.url, 640);
+      const promise = item.kind === 'emoji' ? (emoji.get(item.url) || emoji.set(item.url, load(item.url, EMOJI_SIZE)).get(item.url)) : load(item.url, IMAGE_WIDTH);
       const { src, width, height } = await promise;
       item.node.setAttribute('src', src); item.node.setAttribute('width', String(width)); item.node.setAttribute('height', String(height));
     } catch (error) {
@@ -243,7 +268,7 @@ export async function preparePost(post, { fetchImage, onProgress = () => {}, tit
       item.node.replaceWith(item.kind === 'emoji' ? document.createTextNode(item.alt) : element('span', { class: 'share-missing', text: '[图片加载失败]' }));
     }
   }));
-  if (avatarUrl) tasks.push(() => step(async () => { avatar = await load(avatarUrl, 72); }));
+  if (avatarUrl) tasks.push(() => step(async () => { avatar = await load(avatarUrl, AVATAR_SIZE * SCALE); }));
   await pool(tasks, 4);
   const text = clean(post.topic_title || title).trim();
   return { title: heading && (heading.textContent.trim() || heading.querySelector('img')) ? heading : text, topicId: post.topic_id, slug: post.topic_slug, postNumber: post.post_number,
@@ -253,7 +278,7 @@ export async function preparePost(post, { fetchImage, onProgress = () => {}, tit
 // brief 来自 measurePost：只画开头 cut 像素的正文，底部渐隐并注明全文篇幅；版式参照 FluxDO，楼层号放在作者行右侧。
 export function postCard(post, theme, brief = null) {
   const shown = clean(post.name || post.username || '匿名');
-  const avatar = post.avatar ? element('img', { class: 'share-avatar', alt: '', src: post.avatar.src, width: '36', height: '36' })
+  const avatar = post.avatar ? element('img', { class: 'share-avatar', alt: '', src: post.avatar.src, width: String(AVATAR_SIZE), height: String(AVATAR_SIZE) })
     : element('div', { class: 'share-avatar fallback', text: Array.from(shown)[0]?.toUpperCase() || '?' });
   const number = Number(post.postNumber) || 1;
   const link = `https://linux.do/t/${encodeURIComponent(post.slug || 'topic')}/${post.topicId}/${number}`;
@@ -264,7 +289,6 @@ export function postCard(post, theme, brief = null) {
         element('div', { class: 'share-name', text: shown }),
         element('div', { class: 'share-handle', text: `@${clean(post.username || '匿名')} · ${shareTime(post.createdAt)}` }),
       ]), element('span', { class: 'share-floor', text: number === 1 ? '#1 楼主' : `#${number}` })]),
-      element('div', { class: 'share-rule' }),
       element('div', { class: 'share-post' }, brief ? [element('div', { class: 'share-clip', style: `height: ${brief.cut}px` }, [body]), element('div', { class: 'share-more', text: brief.note })] : [body]),
     ],
     foot: [element('div', { class: 'share-foot-row' }, [uiIcon('link'), element('span', { class: 'share-link', text: link })])] });
@@ -299,6 +323,8 @@ export async function renderShareImage(card) {
   const stage = mount(card);
   try {
     const width = Math.ceil(card.getBoundingClientRect().width), height = Math.ceil(card.getBoundingClientRect().height);
+    // 卡片高度常带小数，向上取整后底边会多出不到 1px 的透明条，部分应用显示成一条黑线；先铺满背景色。
+    const background = getComputedStyle(card).backgroundColor;
     const scale = Math.min(SCALE, MAX_CANVAS / height);
     if (scale < 1) throw Object.assign(new Error('内容太长，无法生成一张图片。'), { code: 'too-tall' });
     const markup = new XMLSerializer().serializeToString(card);
@@ -309,6 +335,7 @@ export async function renderShareImage(card) {
     const canvas = document.createElement('canvas');
     canvas.width = Math.round(width * scale); canvas.height = Math.round(height * scale);
     const context = canvas.getContext('2d');
+    context.fillStyle = background; context.fillRect(0, 0, canvas.width, canvas.height);
     context.scale(scale, scale); context.drawImage(image, 0, 0, width, height);
     const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
     if (!blob) throw new Error('图片生成失败，请重试。');

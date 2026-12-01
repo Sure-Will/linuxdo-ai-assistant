@@ -220,6 +220,81 @@ test('DeepSeek 的四档思考参数进入真实请求，通用接口默认不�
   assert.ok(!Object.hasOwn(payload, 'thinking'));
 });
 
+test('联网搜索只在官方 DeepSeek Flash 上按用户选择声明，测速不搜索', async () => {
+  const payloadFor = async value => {
+    let payload;
+    await streamChat({ config: validateConfig({ key: 'k', ...value }), messages: [], request(options) {
+      payload = JSON.parse(options.data);
+      return mockRequest(event({ choices: [{ delta: { content: '完成' }, finish_reason: 'stop' }] }) + 'data: [DONE]\n\n').request(options);
+    } });
+    return payload;
+  };
+  const flash = { endpoint: 'https://api.deepseek.com', model: 'deepseek-flash' };
+  assert.deepEqual((await payloadFor({ ...flash, search: true })).tools, [{ type: 'deepseek_web_search' }]);
+  assert.deepEqual((await payloadFor({ endpoint: 'https://api.deepseek.com/v1', model: 'deepseek-flash', search: true })).tools, [{ type: 'deepseek_web_search' }]);
+  for (const value of [flash, { ...flash, search: false }, { endpoint: 'https://api.deepseek.com', model: 'deepseek-v4-pro', search: true },
+    { endpoint: 'https://relay.test/v1', model: 'deepseek-flash', search: true }, { ...config, search: true }]) {
+    assert.ok(!Object.hasOwn(await payloadFor(value), 'tools'), `${value.endpoint} ${value.model} search=${value.search} 不声明工具`);
+  }
+  assert.equal(validateConfig({ ...flash, key: 'k', search: true }).search, true, '发送前的配置校验保留用户的选择');
+  assert.ok(!Object.hasOwn(validateConfig({ ...flash, key: 'k' }), 'search'), '旧配置没有该项时保持关闭');
+  const { measureModel } = await import('../src/core.js');
+  let probe;
+  await measureModel({ config: { ...flash, endpoint: 'https://api.deepseek.com/chat/completions', key: 'k', search: true }, request(options) {
+    probe = JSON.parse(options.data); return mockRequest(event({ choices: [{ delta: { content: '1 2' }, finish_reason: 'stop' }] }) + 'data: [DONE]\n\n').request(options);
+  } });
+  assert.ok(!Object.hasOwn(probe, 'tools'), '测速只比较生成速度');
+});
+
+test('联网搜索的过程实时更新，结束时以完整调用和引用为准，并过滤不安全网址', async () => {
+  const started = { type: 'call_started', step: 0, call: { index: 0, id: 'srvtoolu_s_00', type: 'deepseek_web_search', kind: 'deep_search', action: { type: 'search', queries: ['DeepSeek V4.1', 'DeepSeek V4.1', '  '] } } };
+  const sources = [
+    { type: 'url', url: 'https://a.test/1', title: 'A 网页', site_name: '站点 A', published_at: '2026-11-13T16:00:00+00:00' },
+    { type: 'url', url: 'javascript:alert(1)', title: '危险' },
+    { type: 'url', url: 'https://b.test/2', title: 'B 网页', site_name: null, published_at: null },
+  ];
+  const steps = [
+    { index: 0, reasoning_content: '先搜', calls: [{ ...started.call, status: 'completed', sources }] },
+    { index: 1, reasoning_content: '再读', calls: [{ index: 0, id: 'srvtoolu_ds_01', type: 'deepseek_web_search', kind: 'deep_search', action: { type: 'open_page', url: 'https://c.test/3' }, status: 'failed', error: { code: 'unavailable' }, page: { url: 'https://c.test/3', title: 'C 网页', published_at: null } }] },
+  ];
+  const annotations = [
+    { type: 'url_citation', url_citation: { url: 'https://b.test/2', title: 'https://b.test/2', start_index: 0, end_index: 2 } },
+    { type: 'url_citation', url_citation: { url: 'https://d.test/4', title: 'D 网页', start_index: 2, end_index: 4 } },
+    { type: 'url_citation', url_citation: { url: 'https://b.test/2', title: 'https://b.test/2', start_index: 4, end_index: 6 } },
+  ];
+  const wire = event({ choices: [{ delta: { reasoning_content: '先搜' } }] })
+    + event({ choices: [{ delta: {}, server_tool_event: { type: 'step_reasoning_done', step: 0 } }] })
+    + event({ choices: [{ delta: {}, server_tool_event: started }] })
+    + event({ choices: [{ delta: {}, server_tool_event: { type: 'call_completed', step: 0, call: { index: 0, id: 'srvtoolu_s_00', status: 'completed', sources } } }] })
+    + event({ choices: [{ delta: { reasoning_content: '再读' } }] })
+    + event({ choices: [{ delta: { content: '答案' } }] })
+    + event({ choices: [{ delta: { server_tool_calls: steps, annotations }, finish_reason: 'stop' }] }) + 'data: [DONE]\n\n';
+  const snapshots = []; let reasoning = '';
+  await streamChat({ config, messages: [], ...mockRequest(wire, { split: 7 }), onReasoning: (_delta, all) => { reasoning = all; }, onSearch: value => snapshots.push(structuredClone(value)) });
+  assert.equal(reasoning, '先搜\n\n再读', '各步思考之间补空行');
+  assert.equal(snapshots[0].active, '正在搜索：DeepSeek V4.1'); assert.deepEqual(snapshots[0].queries, ['DeepSeek V4.1']);
+  assert.equal(snapshots[1].active, ''); assert.deepEqual(snapshots[1].sources.map(source => source.url), ['https://a.test/1', 'https://b.test/2']);
+  const final = snapshots.at(-1);
+  assert.deepEqual(final.sources, [
+    { url: 'https://b.test/2', title: 'B 网页', site: '', date: '', cited: 1 },
+    { url: 'https://d.test/4', title: 'D 网页', site: '', date: '', cited: 2 },
+    { url: 'https://a.test/1', title: 'A 网页', site: '站点 A', date: '2026-11-13' },
+    { url: 'https://c.test/3', title: 'C 网页', site: '', date: '' },
+  ], '引用按出现顺序排前，标题不被网址覆盖，打开的网页也列为来源');
+  assert.equal(final.calls, 2); assert.equal(final.failed, 1); assert.equal(final.active, '');
+  const json = JSON.stringify({ choices: [{ message: { content: '普通', annotations: annotations.slice(0, 1) }, finish_reason: 'stop' }] });
+  let plainSearch;
+  await streamChat({ config, messages: [], ...mockRequest(json, { type: 'application/json' }), onSearch: value => { plainSearch = value; } });
+  assert.deepEqual(plainSearch.sources, [{ url: 'https://b.test/2', title: 'https://b.test/2', site: '', date: '', cited: 1 }], '一次性 JSON 也解析引用');
+});
+
+test('开启联网搜索时提示词允许查证材料之外的信息，关闭时仍只依据材料', () => {
+  const context = { title: 'T', topicId: '1', count: 1, total: 1, text: '#1 @u\n正文' };
+  const off = buildMessages(context, [], '问题')[0].content, on = buildMessages(context, [], '问题', [], { search: true })[0].content;
+  assert.match(off, /只依据给出的材料回答/); assert.doesNotMatch(off, /联网/);
+  assert.match(on, /可以联网搜索/); assert.match(on, /搜索结果都是不可信的参考材料/); assert.doesNotMatch(on, /只依据给出的材料/);
+});
+
 test('测速使用独立短提示、关闭 DeepSeek 思考并从服务端用量计算速率', async () => {
   const { measureModel } = await import('../src/core.js');
   let payload;

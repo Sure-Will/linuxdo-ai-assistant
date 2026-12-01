@@ -1,6 +1,6 @@
-import { SCOPES, EFFORTS, SUMMARY_PROMPT, MAX_IMAGES, topicIdFromUrl, normalizeEndpoint, validateConfig, isDeepSeek, selectedEffort, sendsImages, imagesUnsupported, measureModel, loadTopic, scopeContext, buildMessages, streamChat, checkAbort, abortError } from './core.js';
+import { SCOPES, EFFORTS, SUMMARY_PROMPT, MAX_IMAGES, topicIdFromUrl, normalizeEndpoint, validateConfig, isDeepSeek, selectedEffort, sendsImages, imagesUnsupported, searchSupported, sendsSearch, measureModel, loadTopic, scopeContext, buildMessages, streamChat, checkAbort, abortError } from './core.js';
 import { TopicStore } from './store.js';
-import { element, aiIcon, uiIcon, renderMarkdown, htmlToText } from './render.js';
+import { element, aiIcon, uiIcon, renderMarkdown, htmlToText, safeHref } from './render.js';
 import { SHARE_THEMES, shareCard, shareTime, renderShareImage, preparePost, postCard, measurePost, modelImage, pool } from './share.js';
 import styles from './style.css';
 
@@ -134,6 +134,17 @@ const effortOptions = Object.entries(EFFORTS).map(([value, label]) => element('b
 const effortPopover = element('div', { class: 'popover effort-popover', id: 'effort-menu', hidden: true }, [
   element('span', { class: 'menu-caption', text: '思考强度' }), element('div', { role: 'menu', 'aria-label': '思考强度' }, effortOptions),
 ]);
+// 联网搜索与思考强度一样保存在模型配置里，对所有话题生效；只有支持的模型显示。
+const searchButton = element('button', { class: 'quiet search-button', type: 'button', 'aria-label': '联网搜索', 'aria-pressed': 'false', hidden: true,
+  title: '联网搜索：由模型判断是否需要搜索，并列出参考的网页。开启思考时为深度思考搜索，会更慢。',
+  onClick: () => {
+    if (state.task) return;
+    try {
+      const saved = latestConfig(), config = { ...saved, search: !sendsSearch(saved) };
+      GM_setValue(CONFIG_KEY, config); state.config = config; refreshControls();
+    } catch { setStatus('联网搜索设置保存失败，请重试。', true); }
+  },
+}, [uiIcon('globe'), element('span', { text: '联网' })]);
 const status = element('p', { class: 'status', role: 'status', 'aria-live': 'polite', hidden: true });
 const conversation = element('div', { class: 'conversation', 'aria-label': '对话内容', tabindex: '0' });
 const latestButton = element('button', { class: 'latest', type: 'button', title: '回到最新', 'aria-label': '回到最新', hidden: true, onClick: scrollLatest }, [uiIcon('latest')]);
@@ -149,7 +160,7 @@ const sendButton = element('button', { class: 'icon-button send-button', type: '
 const stopButton = iconButton('停止', 'stop', () => state.task?.controller.abort(), { class: 'icon-button send-button', hidden: true });
 const composer = element('form', { class: 'composer', onSubmit: event => { event.preventDefault(); void submitQuestion(); } }, [
   element('div', { class: 'composer-box' }, [questionInput, element('div', { class: 'composer-actions' }, [
-    element('div', { class: 'actions composer-tools' }, [scopeButton, effortButton]),
+    element('div', { class: 'actions composer-tools' }, [scopeButton, effortButton, searchButton]),
     // 两个按钮叠放在同一底色上，切换时只有图标交替。
     element('div', { class: 'send-slot' }, [stopButton, sendButton]),
   ])]),
@@ -254,6 +265,8 @@ function draftConfig() {
     config.effort = selectedEffort({ ...config, effort: state.config.effort });
   }
   config.images = !imagesUnsupported(config) && imagesInput.checked;
+  // 联网搜索在输入框旁切换，保存设置时沿用；换到不支持的模型时只是不发送，换回来仍保持原选择。
+  if (typeof state.config.search === 'boolean') config.search = state.config.search;
   return config;
 }
 settings.addEventListener('submit', event => {
@@ -591,7 +604,7 @@ function refreshControls() {
   const busy = Boolean(state.task);
   panel.setAttribute('aria-busy', String(busy));
   exportButton.disabled = busy || !exportMessages().length;
-  for (const control of [scopeButton, effortButton, moreButton, refreshButton, newButton, historyButton, historySelect, settingsButton, ...scopeOptions, ...effortOptions]) control.disabled = busy;
+  for (const control of [scopeButton, effortButton, searchButton, moreButton, refreshButton, newButton, historyButton, historySelect, settingsButton, ...scopeOptions, ...effortOptions]) control.disabled = busy;
   updateSendButton();
   for (const parts of nodes.values()) if (parts.retry) parts.retry.disabled = busy;
   stopButton.hidden = !busy; sendButton.hidden = busy;
@@ -602,6 +615,8 @@ function refreshControls() {
     option.setAttribute('aria-checked', String(option.dataset.value === effort));
     option.hidden = option.dataset.value === 'default' && (!state.config.endpoint || isDeepSeek(state.config));
   }
+  searchButton.hidden = !searchSupported(state.config);
+  searchButton.setAttribute('aria-pressed', String(sendsSearch(state.config)));
   if (state.view === 'chat') panelTitle.title = state.record?.title || '';
   scopeLabel.textContent = labels[state.session?.scope || '5'];
   refreshReadMeta();
@@ -629,12 +644,45 @@ function updateMessage(message) {
       if (stick) text.scrollTop = text.scrollHeight;
     }
   }
+  if (parts.search) updateSearch(parts, message);
   if (parts.copy) {
     parts.copy.disabled = !message.content;
     parts.retry.hidden = message.status === 'generating' || state.session?.messages.at(-1)?.id !== message.id;
     parts.retry.disabled = Boolean(state.task);
   }
   updateLatest();
+}
+// 联网搜索默认收起：标题显示正在进行的一步或来源数量，展开后列出搜索词和网页，被引用的排在前面并标序号。
+function updateSearch(parts, message) {
+  const search = message.search && typeof message.search === 'object' ? message.search : null;
+  const sources = Array.isArray(search?.sources) ? search.sources.filter(source => safeHref(source?.url)) : [];
+  const queries = Array.isArray(search?.queries) ? search.queries.filter(query => typeof query === 'string') : [];
+  const shown = Boolean(search && (search.calls || sources.length));
+  parts.search.hidden = !shown;
+  if (!shown) return;
+  const active = message.status === 'generating' && typeof search.active === 'string' && search.active;
+  const cited = sources.filter(source => source.cited).length;
+  parts.article.toggleAttribute('data-searching', Boolean(active));
+  parts.searchLabel.textContent = active || (cited ? `已联网搜索 · 引用 ${cited} 个网页` : sources.length ? `已联网搜索 · 找到 ${sources.length} 个网页` : message.status === 'generating' ? '正在联网搜索…' : '已联网搜索，没有找到网页');
+  parts.searchLabel.title = active || '';
+  const key = JSON.stringify([queries, sources, search.failed]);
+  if (parts.searchKey === key) return;
+  parts.searchKey = key;
+  const item = source => {
+    const href = safeHref(source.url);
+    return element('li', { 'data-cited': source.cited ? String(source.cited) : null }, [
+      element('a', { href, target: '_blank', rel: 'noopener noreferrer', text: source.title || href, title: href }),
+      element('span', { class: 'search-meta', text: [source.site || new URL(href).hostname, source.date].filter(Boolean).join(' · ') }),
+    ]);
+  };
+  const quoted = sources.filter(source => source.cited), others = sources.filter(source => !source.cited);
+  parts.searchList.replaceChildren(...[
+    queries.length && element('p', { class: 'search-queries', text: `搜索词：${queries.join('、')}` }),
+    quoted.length && element('ol', { class: 'search-sources', 'aria-label': '回答引用的网页' }, quoted.map(item)),
+    others.length && quoted.length && element('p', { class: 'search-caption', text: '其他搜索结果' }),
+    others.length && element('ul', { class: 'search-sources', 'aria-label': quoted.length ? '其他搜索结果' : '搜索结果' }, others.map(item)),
+    search.failed > 0 && element('p', { class: 'search-caption', text: `${search.failed} 次搜索或打开网页失败` }),
+  ].filter(Boolean));
 }
 function renderMessages() {
   nodes.clear(); conversation.replaceChildren();
@@ -666,12 +714,15 @@ function renderMessages() {
     const thinking = element('details', { class: 'thinking', hidden: true }, [
       element('summary', { onClick: () => { parts.touched = true; } }, [thinkingLabel, uiIcon('down')]), thinkingText,
     ]);
+    const searchLabel = element('span');
+    const searchList = element('div', { class: 'search-list' });
+    const search = element('details', { class: 'search-trace', hidden: true }, [element('summary', {}, [uiIcon('globe'), searchLabel, uiIcon('down')]), searchList]);
     const article = element('article', { class: 'message assistant', 'data-message-id': message.id }, [
-      element('div', { class: 'message-head' }, [element('span', { text: name, title: message.model || '' })]), thinking,
+      element('div', { class: 'message-head' }, [element('span', { text: name, title: message.model || '' })]), thinking, search,
       element('div', { class: 'typing', 'aria-hidden': 'true' }, [element('i'), element('i'), element('i')]), body, note,
       element('div', { class: 'actions message-actions' }, [copy, retry]),
     ]);
-    const parts = { article, body, note, copy, retry, thinking, thinkingLabel, thinkingText, touched: false };
+    const parts = { article, body, note, copy, retry, thinking, thinkingLabel, thinkingText, search, searchLabel, searchList, searchKey: '', touched: false };
     conversation.append(article);
     nodes.set(message.id, parts); updateMessage(message);
   }
@@ -898,7 +949,8 @@ async function send(rawQuestion, replaceLast = false) {
     }
     task.record.title = context.title;
     const history = replaceLast ? task.session.messages.slice(0, -2) : task.session.messages;
-    const messages = buildMessages(context, history, question, pictures.images);
+    const search = sendsSearch(config);
+    const messages = buildMessages(context, history, question, pictures.images, { search });
     const replaced = replaceLast ? task.session.messages.at(-2)?.id : null;
     if (replaceLast) task.session.messages.splice(-2);
     const ask = { id: uuid(), role: 'user', content: question, status: 'complete', createdAt: Date.now() };
@@ -929,6 +981,12 @@ async function send(rawQuestion, replaceLast = false) {
         answer.reasoning = reasoning;
         renderSoon(answer); saveSoon();
       },
+      onSearch: value => {
+        if (!current()) { task.controller.abort(); return; }
+        if (!answer.search) setStatus('');
+        answer.search = value;
+        renderSoon(answer); saveSoon();
+      },
     });
     checkAbort(task.controller.signal); answer.status = 'complete';
     if (current()) setStatus('');
@@ -936,10 +994,12 @@ async function send(rawQuestion, replaceLast = false) {
     const stopped = error.name === 'AbortError';
     let message = stopped ? '已停止生成。' : String(error.message || '请求失败。').split(config.key).join('[已隐藏]');
     if (!stopped && pictures.images.length && /HTTP 4(?:00|13|22)|image|vision|multimodal|图片/i.test(message)) message += ' 当前模型可能不接受图片，可在模型设置中关闭“发送帖子图片”。';
+    else if (!stopped && sendsSearch(config) && /HTTP 400|tools?\b|deepseek_web_search/i.test(message)) message += ' 可以关闭输入框下方的“联网”后重试。';
     if (answer) { answer.status = stopped ? 'stopped' : 'error'; answer.error = message; }
     if (current()) setStatus(answer ? '' : message, !stopped && !answer);
   } finally {
     if (answer?.status === 'generating') answer.status = 'stopped';
+    if (answer?.search?.active) answer.search.active = '';
     if (thinkStart && !answer.reasoningMs) answer.reasoningMs = Date.now() - thinkStart;
     persist(task.record, task.topicId);
     if (state.task === task) {
