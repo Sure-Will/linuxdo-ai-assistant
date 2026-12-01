@@ -464,7 +464,7 @@ test('导出图片入口在三个点右侧，生成浅色和深色 PNG，可复�
   for (const [label, rgb, file] of [['浅色', [255, 255, 255], 'export-light.png'], ['深色', [30, 30, 30], 'export-dark.png']]) {
     await page.getByRole('button', { name: label, exact: true }).click();
     await page.locator(`#linuxdo-ai-root .export-preview[aria-busy="false"] canvas[aria-label*="${label}"]`).waitFor();
-    assert.equal(await canvas.evaluate(node => node.width), 1125, '375px 卡片按 3 倍像素输出，手机铺满屏幕也清晰');
+    assert.equal(await canvas.evaluate(node => node.width), 1500, '375px 卡片按 4 倍像素输出，高分屏上铺满或放大都清晰');
     assert.deepEqual(await canvas.evaluate(node => [...node.getContext('2d').getImageData(4, 4, 1, 1).data.slice(0, 3)]), rgb, '画布未被污染且背景正确');
     const [download] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: '保存图片', exact: true }).click()]);
     assert.match(download.suggestedFilename(), /^linuxdo-1001-\d{8}-\d{4}\.png$/);
@@ -493,15 +493,16 @@ const shareStyle = (page, checks) => page.evaluate(checks => {
 }, checks);
 const opaqueBottom = canvas => canvas.evaluate(node => [...node.getContext('2d').getImageData(0, node.height - 1, node.width, 1).data].every((value, i) => i % 4 !== 3 || value === 255));
 
-test('分享图按 3 倍输出并取 2 倍原图，提问与回答主次分明，表格与页脚清楚，底边没有透明条', async t => {
+test('分享图按 4 倍输出并取 2 倍原图，字体不变细，提问与回答主次分明，横线在作者下、正文带底色，底边没有透明条', async t => {
   const page = await setup(t); await configure(page); await captureShare(page);
   await summary(page).click(); await done(page);
   await input(page).fill('谁更谨慎？'); await input(page).press('Enter'); await done(page);
   await page.getByRole('button', { name: '导出图片', exact: true }).click();
   const canvas = page.locator('#linuxdo-ai-root .export-preview[aria-busy="false"] canvas');
   await canvas.waitFor();
-  assert.equal(await canvas.evaluate(node => node.width), 1125);
+  assert.equal(await canvas.evaluate(node => node.width), 1500);
   const chat = await shareStyle(page, {
+    smoothing: ['.share-card', 'webkitFontSmoothing'],
     ask: ['.share-ask', 'backgroundColor'], askBar: ['.share-ask', 'borderLeftWidth'], answer: ['.share-answer .share-body', 'backgroundColor'],
     text: ['.share-body p', 'fontSize'], cell: ['.share-body td', 'borderLeftWidth'], headRule: ['.share-body th', 'borderBottomWidth'],
     foot: ['.share-foot', 'fontSize'], link: ['.share-link', 'fontSize'], wrap: ['.share-body li', 'textWrap'], wrapStyle: ['.share-body li', 'textWrapStyle'],
@@ -509,6 +510,7 @@ test('分享图按 3 倍输出并取 2 倍原图，提问与回答主次分明�
   assert.equal(chat.ask, 'rgba(0, 0, 0, 0)', '提问不加底色'); assert.equal(chat.askBar, '3px', '提问用细线引出');
   assert.equal(chat.answer, 'rgb(245, 245, 245)', '回答放在卡片里');
   assert.equal(chat.text, '15px');
+  assert.equal(chat.smoothing, 'auto', '不用 antialiased，避免 macOS 上笔画变细发灰');
   assert.equal(chat.cell, '0px', '表格不画竖线'); assert.equal(chat.headRule, '1px', '表头下保留一条横线');
   assert.equal(chat.foot, '12px'); assert.equal(chat.link, '12px', '页脚链接不小于 12px');
   assert.match(`${chat.wrap} ${chat.wrapStyle}`, /pretty/, '中文换行避免单字成行');
@@ -526,10 +528,10 @@ test('分享图按 3 倍输出并取 2 倍原图，提问与回答主次分明�
     return { image: card.querySelector('.share-image')?.getAttribute('width'), avatar: card.querySelector('.share-avatar')?.getAttribute('width'),
       order: [...card.children].map(node => node.className).filter(Boolean) };
   });
-  assert.equal(post.image, '1005', '正文图按 335px 显示宽度的 3 倍缩放');
+  assert.equal(post.image, '1212', '正文图按 303px 显示宽度的 4 倍缩放');
   assert.equal(post.avatar, '40');
-  assert.deepEqual(post.order, ['share-head', 'share-title', 'share-rule', 'share-author', 'share-post', 'share-rule share-foot-rule', 'share-foot'], '标题与作者之间有分隔线');
-  assert.equal((await shareStyle(page, { body: ['.share-post .share-body', 'backgroundColor'] })).body, 'rgba(0, 0, 0, 0)', '帖子正文直接放在背景上');
+  assert.deepEqual(post.order, ['share-head', 'share-title', 'share-author', 'share-rule', 'share-post', 'share-rule share-foot-rule', 'share-foot'], '横线在作者和时间下面');
+  assert.equal((await shareStyle(page, { body: ['.share-post .share-body', 'backgroundColor'] })).body, 'rgb(245, 245, 245)', '帖子正文保留底色卡片');
   assert.ok(await opaqueBottom(canvas), '帖子图底边不透明');
   const [file] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: '保存图片', exact: true }).click()]);
   await file.saveAs(path.join(resultsDir, 'post-hd-light.png'));
@@ -686,7 +688,7 @@ test('每楼常驻图片按钮可直接导出，重绘后补回，导出时图�
   await canvas.waitFor();
   assert.deepEqual(await page.evaluate(() => fixture.calls.filter(path => path.startsWith('/posts/'))), ['/posts/2.json'], '只读取被点击的这一楼');
   const images = await page.evaluate(() => fixture.imageRequests);
-  assert.ok(images.some(url => url.includes('/fixture-image/emoji/')) && images.some(url => url.includes('/fixture-image/avatar/144.png')), '同站 emoji 与头像直接读取，头像按 3 倍取 144 尺寸');
+  assert.ok(images.some(url => url.includes('/fixture-image/emoji/')) && images.some(url => url.includes('/fixture-image/avatar/288.png')), '同站 emoji 与头像直接读取，头像按 4 倍取 288 尺寸');
   assert.ok(images.filter(url => url === 'https://cdn.example.test/optimized/table.png').length >= 2, '跨域图片在 CORS 失败后改用油猴请求');
   assert.equal(images.filter(url => url.includes('/original/')).length, 0, '只取正文中显示的优化图');
   assert.equal(await page.evaluate(() => window.fixturePostXss), undefined, '帖子里的脚本与事件不执行');
@@ -732,7 +734,7 @@ test('长帖分享图默认只保留开头，可切换完整长图，超出单�
   const cut = parseInt(brief.clip, 10);
   assert.ok(Math.abs(cut - 1200) <= 240, `截断在约 1200px 处（实际 ${cut}px）`);
   const briefHeight = await canvas.evaluate(node => node.height);
-  assert.ok(briefHeight < 3 * 1700, `只保留开头的图片高度适中（${briefHeight}px）`);
+  assert.ok(briefHeight < 4 * 1700, `只保留开头的图片高度适中（${briefHeight}px）`);
   const [briefFile] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: '保存图片', exact: true }).click()]);
   await briefFile.saveAs(path.join(resultsDir, 'post-long-brief.png'));
   await page.getByRole('button', { name: '导出完整长图', exact: true }).click();
